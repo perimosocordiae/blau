@@ -67,7 +67,7 @@ fn full_rows(grid: &PlayGrid) -> i32 {
 fn full_cols(grid: &PlayGrid) -> i32 {
     let mut count = 0;
     for col in 0..5 {
-        if (0..5).all(|i| grid[i][col]) {
+        if grid.iter().all(|row| row[col]) {
             count += 1;
         }
     }
