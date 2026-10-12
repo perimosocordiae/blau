@@ -78,6 +78,17 @@ impl GameState {
         self.start_player_idx == self.players.len()
     }
 
+    pub fn remaining_tiles_this_round(&self, color: Color) -> usize {
+        let mut count = 0;
+        for factory in &self.factories {
+            count += factory.iter().filter(|&&c| c == color).count();
+        }
+        if let Some(&n) = self.center.get(&color) {
+            count += n;
+        }
+        count
+    }
+
     pub fn start_round(&mut self) {
         self.curr_player_idx = self.start_player_idx;
         self.start_player_idx = self.players.len();

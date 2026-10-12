@@ -42,6 +42,16 @@ pub struct GreedyAgent {
     num_tiles_bias: i32,
     // Value to place on playing colors in the middle of the board.
     middle_bias: i32,
+    // Value to place on making progress towards completing a column.
+    column_progress_bias: i32,
+    // Value to place on making progress towards completing a color set.
+    color_progress_bias: i32,
+    // Value to place on completing a row.
+    row_complete_bias: i32,
+    // Penalty for attempting to complete a row that is impossible to finish.
+    impossible_row_penalty: i32,
+    // Value to place on hypothetical row completion.
+    potential_row_bias: i32,
 }
 
 impl Agent for GreedyAgent {
@@ -59,12 +69,17 @@ impl Agent for GreedyAgent {
 impl GreedyAgent {
     pub fn new() -> Self {
         Self {
-            first_player_bias: 0,
+            first_player_bias: 5,
             new_row_bias: -50,
-            new_row_bias_factor: -1,
-            center_bias: 10,
-            num_tiles_bias: 10,
-            middle_bias: 0,
+            new_row_bias_factor: -3,
+            center_bias: 8,
+            num_tiles_bias: 12,
+            middle_bias: 4,
+            column_progress_bias: 2,
+            color_progress_bias: 3,
+            row_complete_bias: 4,
+            impossible_row_penalty: 15,
+            potential_row_bias: 8,
         }
     }
 
@@ -86,26 +101,55 @@ impl GreedyAgent {
         }
         let num_tiles = game.num_tiles_taken(m).expect("Cannot score move");
         bias += self.num_tiles_bias * num_tiles as i32;
+
+        if m.working_row == 5 {
+            // Placing all tile(s) in the trash.
+            num_trashed += num_tiles;
+            // No need to simulate, we can score directly.
+            let score = (player.score() + total_penalty(num_trashed)).max(0)
+                + crate::player_state::col_bonus(&player.played_tiles)
+                + crate::player_state::row_bonus(&player.played_tiles)
+                + crate::player_state::kind_bonus(&player.played_tiles);
+            return (score, bias);
+        }
+
         let column = played_column(m.working_row, m.color);
-        bias += self.middle_bias * (2 - column as i32);
+        // L1 distance from the center tile (2,2)
+        let l1_dist =
+            (2 - column as i32).abs() + (2 - m.working_row as i32).abs();
+        // Negate + offset the distance to favor tiles closer to the center.
+        // Max L1 distance is 4 (in the corner tiles).
+        bias += self.middle_bias * (4 - l1_dist);
+
+        // Check how close this gets us to the next bonuses.
+        let column_progress =
+            player.played_tiles.iter().filter(|row| row[column]).count();
+        bias += self.column_progress_bias
+            * (column_progress * column_progress) as i32;
+        let color_progress = player
+            .played_tiles
+            .iter()
+            .enumerate()
+            .filter(|(r, row)| row[played_column(*r, m.color)])
+            .count();
+        bias +=
+            self.color_progress_bias * (color_progress * color_progress) as i32;
+
+        let limit = m.working_row + 1;
+        let prev_count = player.working_count[m.working_row];
+        let new_count = (prev_count + num_tiles).min(limit);
 
         // Simulate adding the tiles to the working row.
         let mut grid = player.played_tiles;
         let mut working_count = player.working_count;
         let mut working_color = player.working_color;
-        if m.working_row == 5 {
-            num_trashed += num_tiles;
-        } else {
-            working_color[m.working_row] = m.color;
-            let limit = m.working_row + 1;
-            if working_count[m.working_row] + num_tiles > limit {
-                num_trashed += working_count[m.working_row] + num_tiles - limit;
-                working_count[m.working_row] = limit;
-            } else {
-                working_count[m.working_row] += num_tiles;
-            }
+        working_color[m.working_row] = m.color;
+        if prev_count + num_tiles > limit {
+            num_trashed += prev_count + num_tiles - limit;
         }
+        working_count[m.working_row] = new_count;
 
+        // Simulate updating the grid and scoring.
         let mut round_score = 0;
         for row in 0..5 {
             if working_count[row] > row {
@@ -114,15 +158,33 @@ impl GreedyAgent {
                 round_score += crate::player_state::score_tile(&grid, row, col);
             }
         }
-        round_score += crate::player_state::PENALTIES
-            .iter()
-            .take(num_trashed)
-            .sum::<i32>();
+        round_score += total_penalty(num_trashed);
         let prev_score = player.score();
         let score = (prev_score + round_score).max(0)
             + crate::player_state::col_bonus(&grid)
             + crate::player_state::row_bonus(&grid)
             + crate::player_state::kind_bonus(&grid);
+
+        // Bias for the working row based on its completion status.
+        let remaining = limit - new_count;
+        if remaining == 0 {
+            // Row is complete, bigger rows are better.
+            bias += self.row_complete_bias * (m.working_row as i32);
+        } else if game.remaining_tiles_this_round(m.color)
+            < remaining + num_tiles
+        {
+            // Row is impossible to complete, apply a penalty to the bias.
+            bias -= remaining as i32 * self.impossible_row_penalty;
+        } else {
+            // Row could be completed this round, so let's bias toward more
+            // valuable rows.
+            let col = played_column(m.working_row, m.color);
+            grid[m.working_row][col] = true;
+            let potential_points =
+                crate::player_state::score_tile(&grid, m.working_row, col);
+            bias += potential_points * self.potential_row_bias;
+        }
+
         (score, bias)
     }
 }
@@ -192,4 +254,11 @@ fn player_score(p: &mut PlayerState) -> i32 {
     p.score_round().expect("Cannot score round");
     p.score_bonuses();
     p.score()
+}
+
+fn total_penalty(num_trashed: usize) -> i32 {
+    crate::player_state::PENALTIES
+        .iter()
+        .take(num_trashed)
+        .sum::<i32>()
 }
