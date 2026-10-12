@@ -6,8 +6,8 @@ use rand::seq::IndexedRandom;
 pub fn create_agent(difficulty: usize) -> Box<dyn Agent + Send> {
     match difficulty {
         0 => Box::<GreedyAgent>::default(),
-        1 => Box::new(RoundPlanningAgent::new(false)),
-        _ => Box::new(RoundPlanningAgent::new(true)),
+        1 => Box::new(RoundPlanningAgent::new(6, false)),
+        _ => Box::new(RoundPlanningAgent::new(6, true)),
     }
 }
 
@@ -203,53 +203,62 @@ pub struct RoundPlanningAgent {
 
 impl Agent for RoundPlanningAgent {
     fn choose_action(&self, game: &GameState) -> Move {
-        let mut moves = game.valid_moves();
-        if moves.is_empty() {
-            panic!("No moves to choose from! GameState: {:?}", game);
-        }
-        moves.sort_by_cached_key(|m| self.greedy.score_move(game, m));
-        let start = if moves.len() >= self.num_branches {
-            moves.len() - self.num_branches
-        } else {
-            0
-        };
-        let my_idx = game.curr_player_idx;
-        *moves[start..]
-            .iter()
-            .max_by_key(|m| {
-                let mut ng = game.clone();
-                if ng.take_turn(m).unwrap() {
-                    player_score(&mut ng.players[my_idx])
-                } else {
-                    self.rollout(my_idx, &mut ng)
-                }
-            })
+        let depth = if self.recurse { 1 } else { 0 };
+        self.candidate_moves(game)
+            .into_iter()
+            .max_by_key(|m| self.evaluate_move(game, m, depth))
             .unwrap()
     }
 }
 
 impl RoundPlanningAgent {
-    pub fn new(recurse: bool) -> Self {
+    pub fn new(num_branches: usize, recurse: bool) -> Self {
         Self {
-            num_branches: 5,
+            num_branches,
             recurse,
             greedy: GreedyAgent::new(),
         }
     }
-    fn rollout(&self, idx: usize, game: &mut GameState) -> i32 {
+    fn evaluate_move(&self, game: &GameState, m: &Move, depth: usize) -> i32 {
+        let mut ng = game.clone();
+        let my_idx = game.curr_player_idx;
+        if ng.take_turn(m).unwrap() {
+            player_score(&mut ng.players[my_idx])
+        } else {
+            self.rollout(my_idx, &mut ng, depth)
+        }
+    }
+    fn candidate_moves(&self, game: &GameState) -> Vec<Move> {
+        let mut moves = game.valid_moves();
+        if moves.is_empty() {
+            panic!("No moves to choose from! GameState: {:?}", game);
+        }
+        moves.sort_by_cached_key(|m| self.greedy.score_move(game, m));
+        let start = moves.len().saturating_sub(self.num_branches);
+        moves.drain(0..start);
+        moves
+    }
+    fn rollout(&self, idx: usize, game: &mut GameState, depth: usize) -> i32 {
         loop {
-            let m = if self.recurse && game.curr_player_idx == idx {
-                self.choose_action(game)
+            if self.recurse && depth > 0 && game.curr_player_idx == idx {
+                return self
+                    .candidate_moves(game)
+                    .into_iter()
+                    .map(|m| self.evaluate_move(game, &m, depth - 1))
+                    .max()
+                    .unwrap();
             } else {
-                self.greedy.choose_action(game)
-            };
-            if game.take_turn(&m).unwrap() {
-                return player_score(&mut game.players[idx]);
+                let m = self.greedy.choose_action(game);
+                if game.take_turn(&m).unwrap() {
+                    return player_score(&mut game.players[idx]);
+                }
             }
         }
     }
 }
 
+// TODO: Replace this with a more sophisticated scoring function, similar to
+// the score + bias from the GreedyAgent, but consolidated into millipoints.
 fn player_score(p: &mut PlayerState) -> i32 {
     p.score_round().expect("Cannot score round");
     p.score_bonuses();
