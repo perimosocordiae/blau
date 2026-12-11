@@ -3,7 +3,7 @@ from setuptools_rust import RustExtension, Binding
 
 setup(
     name="blau",
-    version="0.1.7",
+    version="0.1.8",
     author="CJ Carey",
     packages=["blau"],
     zip_safe=False,
