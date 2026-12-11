@@ -249,8 +249,8 @@ impl PlayerState {
 #[test]
 fn scoring_kind_bonuses() {
     let mut p = PlayerState::new("jim");
-    for j in 0..5 {
-        p.played_tiles[j][j] = true;
+    for (j, row) in p.played_tiles.iter_mut().enumerate() {
+        row[j] = true;
     }
     p.played_tiles[0][1] = true;
     assert_eq!(full_kinds(&p.played_tiles), 1);
@@ -264,8 +264,8 @@ fn scoring_kind_bonuses() {
 #[test]
 fn scoring_column_bonuses() {
     let mut p = PlayerState::new("fred");
-    for j in 0..5 {
-        p.played_tiles[j][3] = true;
+    for row in &mut p.played_tiles {
+        row[3] = true;
     }
     p.played_tiles[0][0] = true;
     assert_eq!(full_cols(&p.played_tiles), 1);
@@ -280,9 +280,7 @@ fn scoring_row_bonuses() {
     assert_eq!(p.scores, vec![0, 0, 0]);
 
     p.scores.clear();
-    for j in 0..5 {
-        p.played_tiles[1][j] = true;
-    }
+    p.played_tiles[1].fill(true);
     p.played_tiles[0][0] = true;
     assert_eq!(full_rows(&p.played_tiles), 1);
     p.score_bonuses();

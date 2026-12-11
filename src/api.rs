@@ -64,11 +64,11 @@ pub struct BlauAPI {
     // Player IDs in the same order as agents
     player_ids: Vec<String>,
     // None if human player
-    agents: Vec<Option<Box<dyn Agent + Send>>>,
+    agents: Vec<Option<Box<dyn Agent + Send + Sync>>>,
     // Indicates if the game is over
     game_over: bool,
-    // If Some(i), agents[i] is the tutor.
-    tutor_idx: Option<usize>,
+    // Optional tutor agent for hinting human moves
+    tutor: Option<Box<dyn Agent + Send + Sync>>,
 }
 
 impl BlauAPI {
@@ -127,10 +127,7 @@ impl BlauAPI {
             if let Some(ai) = &self.agents[self.state.curr_player_idx] {
                 let mv = ai.choose_action(&self.state);
                 self.do_action(&MoveMessage::from_move(&mv), &mut notice_cb)?;
-            } else if let Some(tutor_idx) = self.tutor_idx {
-                let tutor = self.agents[tutor_idx]
-                    .as_ref()
-                    .expect("Tutor agent missing");
+            } else if let Some(tutor) = &self.tutor {
                 let tutor_mv = tutor.choose_action(&self.state);
                 // Send tutor move to human player.
                 let msg = GameMessage::Tutor(MoveMessage::from_move(&tutor_mv));
@@ -156,22 +153,17 @@ impl GameAPI for BlauAPI {
             players.iter().map(|p| p.id.as_str()).collect();
         let state = GameState::new(&player_names, &mut rng);
         let player_ids = players.iter().map(|p| p.id.clone()).collect();
-        let mut agents = players
+        let agents = players
             .iter()
             .map(|p| p.level.map(|lvl| create_agent(lvl as usize)))
             .collect::<Vec<_>>();
-        let tutor_idx = if params.tutor_mode {
-            agents.push(Some(create_agent(2))); // Tutor agent
-            Some(agents.len() - 1)
-        } else {
-            None
-        };
+        let tutor = params.tutor_mode.then(|| create_agent(2));
         Ok(Self {
             state,
             player_ids,
             agents,
             game_over: false,
-            tutor_idx,
+            tutor,
         })
     }
 
@@ -182,7 +174,7 @@ impl GameAPI for BlauAPI {
             player_ids: player_info.iter().map(|p| p.id.clone()).collect(),
             agents: vec![], // No agents in restored game.
             game_over: true,
-            tutor_idx: None, // Tutor games are not stored.
+            tutor: None, // Tutor games are not stored.
         })
     }
     fn start<F: FnMut(&str, &str)>(
@@ -242,7 +234,7 @@ impl DynSafeGameAPI for BlauAPI {
     }
 
     fn should_persist(&self) -> bool {
-        self.tutor_idx.is_none()
+        self.tutor.is_none()
     }
 }
 

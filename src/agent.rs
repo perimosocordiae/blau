@@ -3,11 +3,11 @@ use crate::player_move::Move;
 use crate::player_state::{PlayerState, played_column};
 use rand::seq::IndexedRandom;
 
-pub fn create_agent(difficulty: usize) -> Box<dyn Agent + Send> {
+pub fn create_agent(difficulty: usize) -> Box<dyn Agent + Send + Sync> {
     match difficulty {
         0 => Box::<GreedyAgent>::default(),
-        1 => Box::new(RoundPlanningAgent::new(6, false)),
-        _ => Box::new(RoundPlanningAgent::new(6, true)),
+        1 => Box::new(RoundPlanningAgent::new(6, 0)),
+        _ => Box::new(RoundPlanningAgent::new(6, 1)),
     }
 }
 
@@ -197,25 +197,24 @@ impl Default for GreedyAgent {
 
 pub struct RoundPlanningAgent {
     num_branches: usize,
-    recurse: bool,
+    max_depth: usize,
     greedy: GreedyAgent,
 }
 
 impl Agent for RoundPlanningAgent {
     fn choose_action(&self, game: &GameState) -> Move {
-        let depth = if self.recurse { 1 } else { 0 };
         self.candidate_moves(game)
             .into_iter()
-            .max_by_key(|m| self.evaluate_move(game, m, depth))
+            .max_by_key(|m| self.evaluate_move(game, m, self.max_depth))
             .unwrap()
     }
 }
 
 impl RoundPlanningAgent {
-    pub fn new(num_branches: usize, recurse: bool) -> Self {
+    pub fn new(num_branches: usize, max_depth: usize) -> Self {
         Self {
             num_branches,
-            recurse,
+            max_depth,
             greedy: GreedyAgent::new(),
         }
     }
@@ -240,7 +239,7 @@ impl RoundPlanningAgent {
     }
     fn rollout(&self, idx: usize, game: &mut GameState, depth: usize) -> i32 {
         loop {
-            if self.recurse && depth > 0 && game.curr_player_idx == idx {
+            if depth > 0 && game.curr_player_idx == idx {
                 return self
                     .candidate_moves(game)
                     .into_iter()
