@@ -1,7 +1,10 @@
-use crate::agent::{Agent, create_agent};
+use crate::agent::{Agent, RoundPlanningAgent, create_agent};
 use crate::game_state;
 use crate::player_move;
-use pyo3::exceptions::PyValueError;
+use crate::value_model::{
+    FEATURE_NAMES, ValueModelSpec, extract_features, terminal_margin,
+};
+use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 
 #[pyclass]
@@ -56,6 +59,20 @@ impl BlauState {
 
     fn is_finished(&self) -> bool {
         self.gs.is_finished()
+    }
+
+    fn features(&self, player_idx: usize) -> PyResult<Vec<f64>> {
+        if player_idx >= self.gs.players.len() {
+            return Err(PyIndexError::new_err("player_idx out of range"));
+        }
+        Ok(extract_features(&self.gs, player_idx).to_vec())
+    }
+
+    fn terminal_margin(&self, player_idx: usize) -> PyResult<f64> {
+        if player_idx >= self.gs.players.len() {
+            return Err(PyIndexError::new_err("player_idx out of range"));
+        }
+        Ok(terminal_margin(&self.gs, player_idx))
     }
 }
 
@@ -117,6 +134,25 @@ impl BlauAgent {
         }
     }
 
+    #[staticmethod]
+    #[pyo3(signature = (spec_json, num_branches = 6, max_depth = 1))]
+    fn from_model_json(
+        spec_json: &str,
+        num_branches: usize,
+        max_depth: usize,
+    ) -> PyResult<Self> {
+        let spec: ValueModelSpec = serde_json::from_str(spec_json)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let model = spec.build().map_err(PyValueError::new_err)?;
+        Ok(Self {
+            ga: Box::new(RoundPlanningAgent::with_value_model(
+                num_branches,
+                max_depth,
+                model,
+            )),
+        })
+    }
+
     fn choose_action(&self, game: PyRef<'_, BlauState>) -> BlauMove {
         BlauMove {
             pm: self.ga.choose_action(&game.gs),
@@ -127,6 +163,7 @@ impl BlauAgent {
 #[pymodule]
 fn blau(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__doc__", "Blau's core game logic.")?;
+    m.add("FEATURE_NAMES", FEATURE_NAMES.to_vec())?;
     m.add_class::<BlauMove>()?;
     m.add_class::<BlauState>()?;
     m.add_class::<BlauAgent>()?;

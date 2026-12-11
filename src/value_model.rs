@@ -8,6 +8,12 @@ pub trait ValueModel: Send + Sync {
     fn evaluate(&self, game: &GameState, my_idx: usize) -> f64;
 }
 
+impl ValueModel for Box<dyn ValueModel> {
+    fn evaluate(&self, game: &GameState, my_idx: usize) -> f64 {
+        (**self).evaluate(game, my_idx)
+    }
+}
+
 /// Baseline value model: player's score plus projected end-of-game bonuses.
 ///
 /// Matches the original `RoundPlanningAgent` evaluation heuristic.
@@ -20,7 +26,8 @@ impl ValueModel for ScoreValueModel {
     }
 }
 
-/// Named indices into the feature vector produced by [`extract_features`].
+/// Named indices into the non-terminal feature vector produced by
+/// [`extract_features`].
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feature {
@@ -44,14 +51,58 @@ pub enum Feature {
     OpenWorkingRows,
     /// Current round number.
     RoundNumber,
-    /// 1.0 if the game has ended, else 0.0.
-    IsFinished,
-    /// +1.0 if `my_idx` won a finished game, -1.0 if lost, 0.0 otherwise.
-    TerminalWin,
+    /// Number of players in the game (2, 3, or 4).
+    NumPlayers,
 }
 
 /// Number of features produced by [`extract_features`].
-pub const NUM_FEATURES: usize = Feature::TerminalWin as usize + 1;
+pub const NUM_FEATURES: usize = Feature::NumPlayers as usize + 1;
+
+/// Human-readable names corresponding to each [`Feature`] index.
+pub const FEATURE_NAMES: [&str; NUM_FEATURES] = [
+    "projected_score",
+    "score_margin",
+    "is_start_player",
+    "col_progress",
+    "color_progress",
+    "row_progress",
+    "center_occupancy",
+    "working_fill_ratio",
+    "open_working_rows",
+    "round_number",
+    "num_players",
+];
+
+/// Exact terminal evaluation for a finished game: final score margin against
+/// the best opponent, with a small tiebreak (`±0.5`) on completed horizontal
+/// rows matching Azul's tie-breaking rule.
+pub fn terminal_margin(game: &GameState, my_idx: usize) -> f64 {
+    let me = &game.players[my_idx];
+    let my_score = me.score();
+    let best_opp = game
+        .players
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != my_idx)
+        .map(|(_, p)| (p.score(), p.num_full_rows()))
+        .max();
+    let Some((opp_score, opp_rows)) = best_opp else {
+        return my_score as f64;
+    };
+    let margin = (my_score - opp_score) as f64;
+    if my_score == opp_score {
+        let my_rows = me.num_full_rows();
+        if my_rows > opp_rows {
+            0.5
+        } else if my_rows < opp_rows {
+            -0.5
+        } else {
+            0.0
+        }
+    } else {
+        margin
+    }
+}
 
 /// Extracts a fixed-size feature vector describing a post-round `GameState`
 /// from the perspective of player `my_idx`.
@@ -60,7 +111,6 @@ pub fn extract_features(
     my_idx: usize,
 ) -> [f64; NUM_FEATURES] {
     let me = &game.players[my_idx];
-    let is_finished = game.is_finished();
     let my_proj = projected_score(game, me);
 
     let best_opp_proj = game
@@ -73,11 +123,12 @@ pub fn extract_features(
         .unwrap_or(my_proj);
     let score_margin = (my_proj - best_opp_proj) as f64;
 
-    let is_start_player = if !is_finished && game.start_player_idx() == my_idx {
-        1.0
-    } else {
-        0.0
-    };
+    let is_start_player =
+        if !game.is_finished() && game.start_player_idx() == my_idx {
+            1.0
+        } else {
+            0.0
+        };
 
     let mut row_counts = [0i32; 5];
     let mut col_counts = [0i32; 5];
@@ -112,24 +163,6 @@ pub fn extract_features(
         }
     }
 
-    let terminal_win = if is_finished {
-        let my_key = (me.score(), me.num_full_rows());
-        let best_opp_key = game
-            .players
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != my_idx)
-            .map(|(_, p)| (p.score(), p.num_full_rows()))
-            .max();
-        match best_opp_key {
-            Some(opp) if my_key > opp => 1.0,
-            Some(opp) if my_key < opp => -1.0,
-            _ => 0.0,
-        }
-    } else {
-        0.0
-    };
-
     let mut features = [0.0; NUM_FEATURES];
     features[Feature::ProjectedScore as usize] = my_proj as f64;
     features[Feature::ScoreMargin as usize] = score_margin;
@@ -141,9 +174,7 @@ pub fn extract_features(
     features[Feature::WorkingFillRatio as usize] = working_fill_ratio;
     features[Feature::OpenWorkingRows as usize] = open_working_rows;
     features[Feature::RoundNumber as usize] = game.round_number() as f64;
-    features[Feature::IsFinished as usize] =
-        if is_finished { 1.0 } else { 0.0 };
-    features[Feature::TerminalWin as usize] = terminal_win;
+    features[Feature::NumPlayers as usize] = game.players.len() as f64;
     features
 }
 
@@ -155,7 +186,8 @@ fn projected_score(game: &GameState, p: &PlayerState) -> i32 {
     }
 }
 
-/// Linear value model over [`extract_features`]: `bias + dot(weights, features)`.
+/// Linear value model over [`extract_features`]: `bias + dot(weights, features)`
+/// on non-terminal states, and exact [`terminal_margin`] on finished games.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinearValueModel {
     pub weights: [f64; NUM_FEATURES],
@@ -172,7 +204,7 @@ impl Default for LinearValueModel {
     fn default() -> Self {
         // Starter hand-tuned weights for iterating via self-play:
         // prioritizes projected score + margin over opponents, with small
-        // bonuses for start-player priority, board progress, and winning.
+        // bonuses for start-player priority and board progress.
         let mut weights = [0.0; NUM_FEATURES];
         weights[Feature::ProjectedScore as usize] = 1.0;
         weights[Feature::ScoreMargin as usize] = 0.5;
@@ -183,13 +215,15 @@ impl Default for LinearValueModel {
         weights[Feature::CenterOccupancy as usize] = 0.15;
         weights[Feature::WorkingFillRatio as usize] = 0.5;
         weights[Feature::OpenWorkingRows as usize] = 0.25;
-        weights[Feature::TerminalWin as usize] = 50.0;
         Self { weights, bias: 0.0 }
     }
 }
 
 impl ValueModel for LinearValueModel {
     fn evaluate(&self, game: &GameState, my_idx: usize) -> f64 {
+        if game.is_finished() {
+            return terminal_margin(game, my_idx);
+        }
         let features = extract_features(game, my_idx);
         let dot: f64 =
             self.weights.iter().zip(&features).map(|(w, x)| w * x).sum();
@@ -228,7 +262,8 @@ impl DenseLayer {
 }
 
 /// Feed-forward MLP with ReLU hidden layers and a scalar linear output over
-/// [`extract_features`].
+/// [`extract_features`] on non-terminal states, and exact [`terminal_margin`]
+/// on finished games.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MlpValueModel {
     pub layers: Vec<DenseLayer>,
@@ -265,12 +300,36 @@ impl MlpValueModel {
 
 impl ValueModel for MlpValueModel {
     fn evaluate(&self, game: &GameState, my_idx: usize) -> f64 {
+        if game.is_finished() {
+            return terminal_margin(game, my_idx);
+        }
         let mut activations = extract_features(game, my_idx).to_vec();
         let last = self.layers.len() - 1;
         for (idx, layer) in self.layers.iter().enumerate() {
             activations = layer.forward(&activations, idx < last);
         }
         activations[0]
+    }
+}
+
+/// Serializable specification for constructing any [`ValueModel`] from JSON.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ValueModelSpec {
+    Score,
+    Linear(LinearValueModel),
+    Mlp(MlpValueModel),
+}
+
+impl ValueModelSpec {
+    pub fn build(self) -> Result<Box<dyn ValueModel>, String> {
+        match self {
+            ValueModelSpec::Score => Ok(Box::new(ScoreValueModel)),
+            ValueModelSpec::Linear(model) => Ok(Box::new(model)),
+            ValueModelSpec::Mlp(model) => {
+                Ok(Box::new(MlpValueModel::new(model.layers)?))
+            }
+        }
     }
 }
 
@@ -296,6 +355,28 @@ mod tests {
     }
 
     #[test]
+    fn terminal_margin_breaks_score_ties_by_full_rows() {
+        let mut rng = ChaCha8Rng::from_seed([13; 32]);
+        let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
+        // Both score 7: player 0 has a full row (5 tile pts + 2 row bonus),
+        // player 1 has a full column (7 col bonus, 0 full rows).
+        gs.players[0].played_tiles[0] = [true, true, true, true, false];
+        gs.players[0].add_tiles(0, Color::Purple, 1).unwrap();
+        gs.players[0].score_round().unwrap();
+        gs.players[0].score_bonuses();
+        for row in &mut gs.players[1].played_tiles {
+            row[0] = true;
+        }
+        gs.players[1].score_bonuses();
+
+        assert!(gs.is_finished());
+        assert_eq!(gs.players[0].score(), 7);
+        assert_eq!(gs.players[1].score(), 7);
+        assert_eq!(terminal_margin(&gs, 0), 0.5);
+        assert_eq!(terminal_margin(&gs, 1), -0.5);
+    }
+
+    #[test]
     fn mlp_value_model_validates_and_evaluates() {
         assert!(MlpValueModel::new(vec![]).is_err());
 
@@ -315,5 +396,14 @@ mod tests {
         let gs = GameState::new(&["A", "B"], &mut rng).unwrap();
         // Hidden ReLU outputs [1.0, 0.0] -> output 3.0 * 1.0 + 10.0 * 0.0 + 0.5 = 3.5.
         assert_eq!(mlp.evaluate(&gs, 0), 3.5);
+    }
+
+    #[test]
+    fn value_model_spec_roundtrips_json() {
+        let spec = ValueModelSpec::Linear(LinearValueModel::default());
+        let json = serde_json::to_string(&spec).unwrap();
+        assert!(json.contains(r#""type":"linear""#));
+        let parsed: ValueModelSpec = serde_json::from_str(&json).unwrap();
+        let _model = parsed.build().unwrap();
     }
 }

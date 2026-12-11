@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from argparse import ArgumentParser
 from collections.abc import Sequence
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -18,10 +19,25 @@ def main():
     ap.add_argument("--debug", action="store_true")
     ap.add_argument("--base_level", type=int, default=1)
     ap.add_argument("--test_level", type=int, default=2)
+    ap.add_argument("--base_model", type=Path, default=None)
+    ap.add_argument("--test_model", type=Path, default=None)
+    ap.add_argument("--num_branches", type=int, default=6)
+    ap.add_argument("--max_depth", type=int, default=1)
     args = ap.parse_args()
 
-    levels = [args.test_level] + [args.base_level] * (args.num_players - 1)
-    agents = [BlauAgent(level) for level in levels]
+    def make_agent(level: int, model_path: Path | None) -> BlauAgent:
+        if model_path is not None:
+            return BlauAgent.from_model_json(
+                model_path.read_text(),
+                num_branches=args.num_branches,
+                max_depth=args.max_depth,
+            )
+        return BlauAgent(level)
+
+    agents = [make_agent(args.test_level, args.test_model)] + [
+        make_agent(args.base_level, args.base_model)
+        for _ in range(args.num_players - 1)
+    ]
     agent_names = ["Test", "B", "C", "D"][: args.num_players]
 
     scores = play_games(agents, agent_names, args.num_games)

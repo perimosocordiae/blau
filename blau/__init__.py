@@ -1,1 +1,3 @@
-from .blau import BlauAgent, BlauMove, BlauState
+from .blau import FEATURE_NAMES, BlauAgent, BlauMove, BlauState
+
+__all__ = ["FEATURE_NAMES", "BlauAgent", "BlauMove", "BlauState"]
