@@ -213,6 +213,14 @@ impl GameState {
         self.center.has_start
     }
 
+    pub fn start_player_idx(&self) -> usize {
+        self.start_player_idx
+    }
+
+    pub fn round_number(&self) -> usize {
+        self.round_number
+    }
+
     pub fn remaining_tiles_this_round(&self, color: Color) -> usize {
         let cidx = color as usize;
         let mut count = self.center.counts[cidx] as usize;

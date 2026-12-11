@@ -1,13 +1,19 @@
 use crate::game_state::GameState;
 use crate::player_move::Move;
-use crate::player_state::{PlayerState, played_column};
+use crate::player_state::played_column;
+use crate::value_model::{LinearValueModel, ScoreValueModel, ValueModel};
 use rand::seq::IndexedRandom;
 
 pub fn create_agent(difficulty: usize) -> Box<dyn Agent + Send + Sync> {
     match difficulty {
         0 => Box::<GreedyAgent>::default(),
         1 => Box::new(RoundPlanningAgent::new(6, 0)),
-        _ => Box::new(RoundPlanningAgent::new(6, 1)),
+        2 => Box::new(RoundPlanningAgent::new(6, 1)),
+        _ => Box::new(RoundPlanningAgent::with_value_model(
+            6,
+            1,
+            LinearValueModel::default(),
+        )),
     }
 }
 
@@ -278,30 +284,47 @@ pub struct RoundPlanningAgent {
     num_branches: usize,
     max_depth: usize,
     greedy: GreedyAgent,
+    value_model: Box<dyn ValueModel>,
 }
 
 impl Agent for RoundPlanningAgent {
     fn choose_action(&self, game: &GameState) -> Move {
         self.candidate_moves(game)
             .into_iter()
-            .max_by_key(|m| self.evaluate_move(game, m, self.max_depth))
+            .map(|m| {
+                let val = self.evaluate_move(game, &m, self.max_depth);
+                (m, val)
+            })
+            .max_by(|(_, va), (_, vb)| va.total_cmp(vb))
+            .map(|(m, _)| m)
             .unwrap()
     }
 }
 
 impl RoundPlanningAgent {
     pub fn new(num_branches: usize, max_depth: usize) -> Self {
+        Self::with_value_model(num_branches, max_depth, ScoreValueModel)
+    }
+
+    pub fn with_value_model(
+        num_branches: usize,
+        max_depth: usize,
+        value_model: impl ValueModel + 'static,
+    ) -> Self {
         Self {
             num_branches,
             max_depth,
             greedy: GreedyAgent::new(),
+            value_model: Box::new(value_model),
         }
     }
-    fn evaluate_move(&self, game: &GameState, m: &Move, depth: usize) -> i32 {
+
+    fn evaluate_move(&self, game: &GameState, m: &Move, depth: usize) -> f64 {
         let mut ng = game.clone();
         let my_idx = game.curr_player_idx;
         if ng.take_turn(m).unwrap() {
-            player_score(&mut ng.players[my_idx])
+            ng.finish_round().unwrap();
+            self.value_model.evaluate(&ng, my_idx)
         } else {
             self.rollout(my_idx, &mut ng, depth)
         }
@@ -326,31 +349,24 @@ impl RoundPlanningAgent {
         }
         top.into_iter().map(|(m, _)| m).collect()
     }
-    fn rollout(&self, idx: usize, game: &mut GameState, depth: usize) -> i32 {
+    fn rollout(&self, idx: usize, game: &mut GameState, depth: usize) -> f64 {
         loop {
             if depth > 0 && game.curr_player_idx == idx {
                 return self
                     .candidate_moves(game)
                     .into_iter()
                     .map(|m| self.evaluate_move(game, &m, depth - 1))
-                    .max()
+                    .max_by(f64::total_cmp)
                     .unwrap();
             } else {
                 let m = self.greedy.choose_action(game);
                 if game.take_turn(&m).unwrap() {
-                    return player_score(&mut game.players[idx]);
+                    game.finish_round().unwrap();
+                    return self.value_model.evaluate(game, idx);
                 }
             }
         }
     }
-}
-
-// TODO: Replace this with a more sophisticated scoring function, similar to
-// the score + bias from the GreedyAgent, but consolidated into millipoints.
-fn player_score(p: &mut PlayerState) -> i32 {
-    p.score_round().expect("Cannot score round");
-    p.score_bonuses();
-    p.score()
 }
 
 fn total_penalty(num_trashed: usize) -> i32 {

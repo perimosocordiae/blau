@@ -6,3 +6,4 @@ pub mod player_move;
 pub mod player_state;
 #[cfg(feature = "pyo3")]
 mod python_module;
+pub mod value_model;
