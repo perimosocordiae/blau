@@ -1,4 +1,4 @@
-use crate::colors::Color;
+use crate::colors::{ALL_COLORS, Color};
 use crate::player_move::Move;
 use crate::player_state::PlayerState;
 use rand::seq::SliceRandom;
@@ -169,14 +169,6 @@ where
     serializer.serialize_i64(vec.len() as i64)
 }
 
-const ALL_COLORS: [Color; 5] = [
-    Color::Blue,
-    Color::Orange,
-    Color::Green,
-    Color::Red,
-    Color::Purple,
-];
-
 impl GameState {
     pub fn new(
         player_names: &[&str],
@@ -190,7 +182,7 @@ impl GameState {
         let mut my_rng = ChaCha8Rng::from_seed(seed);
 
         let mut tile_bag: Vec<Color> =
-            (0..20).flat_map(|_x| ALL_COLORS.iter()).cloned().collect();
+            std::iter::repeat_n(ALL_COLORS, 20).flatten().collect();
         tile_bag.shuffle(&mut my_rng);
         let players: Vec<PlayerState> =
             player_names.iter().map(|&p| PlayerState::new(p)).collect();

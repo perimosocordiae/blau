@@ -65,13 +65,9 @@ fn full_rows(grid: &PlayGrid) -> i32 {
 }
 
 fn full_cols(grid: &PlayGrid) -> i32 {
-    let mut count = 0;
-    for col in 0..5 {
-        if grid.iter().all(|row| row[col]) {
-            count += 1;
-        }
-    }
-    count
+    (0..5)
+        .filter(|&col| grid.iter().all(|row| row[col]))
+        .count() as i32
 }
 
 fn full_kinds(grid: &PlayGrid) -> i32 {
@@ -145,9 +141,7 @@ impl PlayerState {
     }
 
     pub fn send_to_trash(&mut self, c: Color, num_tiles: usize) {
-        for _i in 0..num_tiles {
-            self.trashed_tiles.push(c);
-        }
+        self.trashed_tiles.extend(std::iter::repeat_n(c, num_tiles));
     }
 
     fn is_played(&self, row: usize, c: Color) -> bool {

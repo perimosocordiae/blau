@@ -24,16 +24,17 @@ fn checks_movable() {
     assert!(!Color::Blank.is_movable());
 }
 
+pub const ALL_COLORS: [Color; 5] = [
+    Color::Blue,
+    Color::Orange,
+    Color::Green,
+    Color::Red,
+    Color::Purple,
+];
+
 impl TryFrom<usize> for Color {
     type Error = ();
     fn try_from(v: usize) -> Result<Self, Self::Error> {
-        match v {
-            0 => Ok(Color::Blue),
-            1 => Ok(Color::Orange),
-            2 => Ok(Color::Green),
-            3 => Ok(Color::Red),
-            4 => Ok(Color::Purple),
-            _ => Err(()),
-        }
+        ALL_COLORS.get(v).copied().ok_or(())
     }
 }
