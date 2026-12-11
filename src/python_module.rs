@@ -12,11 +12,12 @@ struct BlauState {
 #[pymethods]
 impl BlauState {
     #[new]
-    fn new(names: Vec<String>) -> Self {
+    fn new(names: Vec<String>) -> PyResult<Self> {
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut rng = rand::rng();
-        let gs = game_state::GameState::new(&name_refs, &mut rng);
-        Self { gs }
+        let gs = game_state::GameState::new(&name_refs, &mut rng)
+            .map_err(PyValueError::new_err)?;
+        Ok(Self { gs })
     }
 
     fn start_round(&mut self) {

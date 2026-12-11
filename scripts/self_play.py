@@ -33,9 +33,8 @@ def main():
         scores.plot(kind="box", ax=axes[0], xlabel="AI Player", ylabel="Score")
         axes[0].set_xlabel("AI Player")
 
-    # compute rankings, see https://www.berkayantmen.com/rank
-    ranks = scores.copy()
-    ranks[:] = args.num_players - scores.values.argsort().argsort()
+    # compute rankings (1 = winner; ties share the better rank)
+    ranks = scores.rank(axis=1, ascending=False, method="min").astype(int)
     print("\nPer game ranking (1 = winner)")
     print(ranks.describe())
     if args.plot:
@@ -83,7 +82,7 @@ def main():
     elos = np.zeros((len(scores) + 1, args.num_players))
     elos[0] = 1500 + np.arange(args.num_players)
     for i, s in enumerate(scores.values):
-        elos[i + 1] = elos[i] + update_elos(elos[i], s.argsort(), k)
+        elos[i + 1] = elos[i] + update_elos(elos[i], s, k)
         k = max(0.99 * k, 1)
     print("\nFinal Elo ratings:")
     for elo, name in sorted(zip(elos[-1], agent_names), reverse=True):
@@ -122,22 +121,30 @@ def play_games(
     return pd.DataFrame(agent_scores)
 
 
-def _elo_change(rating_loser: float, rating_winner: float, k: float) -> float:
-    gap = rating_winner - rating_loser
-    return k / (1 + 10 ** (gap / 400))
+def _elo_expected(rating_a: float, rating_b: float) -> float:
+    return 1.0 / (1.0 + 10 ** ((rating_b - rating_a) / 400))
 
 
 def update_elos(
-    current_elos: Sequence[float], ranking: Sequence[int], elo_k: float
+    current_elos: Sequence[float], game_scores: Sequence[float], elo_k: float
 ) -> list[float]:
     num_players = len(current_elos)
     elo_change = [0.0] * num_players
-    for j in range(1, num_players):
-        idx_loser = ranking[j - 1]
-        idx_winner = ranking[j]
-        delta = _elo_change(current_elos[idx_loser], current_elos[idx_winner], elo_k)
-        elo_change[idx_loser] -= delta
-        elo_change[idx_winner] += delta
+    if num_players < 2:
+        return elo_change
+    k_pair = elo_k / (num_players - 1)
+    for i in range(num_players):
+        for j in range(i + 1, num_players):
+            expected_i = _elo_expected(current_elos[i], current_elos[j])
+            if game_scores[i] > game_scores[j]:
+                actual_i = 1.0
+            elif game_scores[i] < game_scores[j]:
+                actual_i = 0.0
+            else:
+                actual_i = 0.5
+            delta = k_pair * (actual_i - expected_i)
+            elo_change[i] += delta
+            elo_change[j] -= delta
     return elo_change
 
 

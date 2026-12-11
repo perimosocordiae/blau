@@ -74,8 +74,8 @@ impl Center {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        !self.has_start && self.counts == [0; 5]
+    fn has_playable_tiles(&self) -> bool {
+        self.counts != [0; 5]
     }
 
     fn get(&self, color: Color) -> usize {
@@ -154,7 +154,12 @@ pub struct GameState {
     start_player_idx: usize,
     pub curr_player_idx: usize,
     round_number: usize,
+    #[serde(skip, default = "default_rng")]
     rng: ChaCha8Rng,
+}
+
+fn default_rng() -> ChaCha8Rng {
+    ChaCha8Rng::from_seed([0; 32])
 }
 
 fn as_vec_len<S>(vec: &[Color], serializer: S) -> Result<S::Ok, S::Error>
@@ -173,7 +178,13 @@ const ALL_COLORS: [Color; 5] = [
 ];
 
 impl GameState {
-    pub fn new(player_names: &[&str], rng: &mut impl rand::Rng) -> GameState {
+    pub fn new(
+        player_names: &[&str],
+        rng: &mut impl rand::Rng,
+    ) -> Result<GameState, String> {
+        if player_names.is_empty() {
+            return Err("Game requires at least one player.".to_string());
+        }
         // Initialize the internal RNG.
         let seed: [u8; 32] = rng.random();
         let mut my_rng = ChaCha8Rng::from_seed(seed);
@@ -185,7 +196,7 @@ impl GameState {
             player_names.iter().map(|&p| PlayerState::new(p)).collect();
         let center = Center::new();
         let num_factories = player_names.len() * 2 + 1;
-        GameState {
+        Ok(GameState {
             tile_bag,
             box_lid: vec![],
             factories: vec![Factory::default(); num_factories],
@@ -195,7 +206,7 @@ impl GameState {
             curr_player_idx: 0,
             round_number: 0,
             rng: my_rng,
-        }
+        })
     }
 
     pub fn current_player(&self) -> &PlayerState {
@@ -207,7 +218,7 @@ impl GameState {
     }
 
     pub fn is_start_token_available(&self) -> bool {
-        self.start_player_idx == self.players.len()
+        self.center.has_start
     }
 
     pub fn remaining_tiles_this_round(&self, color: Color) -> usize {
@@ -229,19 +240,26 @@ impl GameState {
         counts
     }
 
+    fn draw_tile(&mut self) -> Option<Color> {
+        if self.tile_bag.is_empty() && !self.box_lid.is_empty() {
+            self.tile_bag.append(&mut self.box_lid);
+            self.tile_bag.shuffle(&mut self.rng);
+        }
+        self.tile_bag.pop()
+    }
+
     pub fn start_round(&mut self) {
         self.curr_player_idx = self.start_player_idx;
-        self.start_player_idx = self.players.len();
         // replace the start token in the center
         self.center.insert_start();
         // fill factories from the tile bag
-        for factory in &mut self.factories {
+        'fill: for fidx in 0..self.factories.len() {
             for _i in 0..4 {
-                if let Some(tile) = self.tile_bag.pop() {
-                    factory.push(tile);
+                if let Some(tile) = self.draw_tile() {
+                    self.factories[fidx].push(tile);
                 } else {
-                    // tile bag is empty, this can happen in later rounds
-                    return;
+                    // Both tile bag and box lid are empty.
+                    break 'fill;
                 }
             }
         }
@@ -249,7 +267,8 @@ impl GameState {
     }
 
     fn is_round_over(&self) -> bool {
-        self.center.is_empty() && self.factories.iter().all(|f| f.is_empty())
+        !self.center.has_playable_tiles()
+            && self.factories.iter().all(|f| f.is_empty())
     }
 
     pub fn num_tiles_taken(&self, m: &Move) -> Result<usize, String> {
@@ -261,7 +280,11 @@ impl GameState {
                 Err(format!("Color {:?} is not in the center.", m.color))
             }
         } else {
-            Ok(self.factories[m.factory_idx - 1].count(m.color))
+            let factory =
+                self.factories.get(m.factory_idx - 1).ok_or_else(|| {
+                    format!("Invalid factory #{}.", m.factory_idx)
+                })?;
+            Ok(factory.count(m.color))
         }
     }
 
@@ -328,11 +351,6 @@ impl GameState {
                 player.score_bonuses();
             }
             return Ok(true);
-        }
-        // Prep the tile bag for the next round, if necessary.
-        if self.tile_bag.len() < 4 * self.factories.len() {
-            self.tile_bag.append(&mut self.box_lid);
-            self.tile_bag.shuffle(&mut self.rng);
         }
         Ok(false)
     }
@@ -403,7 +421,7 @@ impl GameState {
 #[test]
 fn json_roundtrip_factories_and_center() {
     let mut rng = ChaCha8Rng::from_seed([42; 32]);
-    let mut gs = GameState::new(&["A", "B"], &mut rng);
+    let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
     gs.start_round();
     let mv = gs.valid_moves()[0];
     gs.take_turn(&mv).unwrap();
@@ -418,4 +436,97 @@ fn json_roundtrip_factories_and_center() {
     for (a, b) in restored.factories.iter().zip(&gs.factories) {
         assert_eq!(a.0, b.0);
     }
+}
+
+#[test]
+fn round_ends_when_no_tiles_enter_center() {
+    let mut rng = ChaCha8Rng::from_seed([1; 32]);
+    let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
+    // 5 monochromatic factories of 4 tiles each, plus tiles for round 2.
+    gs.tile_bag = [
+        [Color::Blue; 4],
+        [Color::Orange; 4],
+        [Color::Green; 4],
+        [Color::Red; 4],
+        [Color::Purple; 4],
+        [Color::Blue; 4],
+        [Color::Orange; 4],
+        [Color::Green; 4],
+        [Color::Red; 4],
+        [Color::Purple; 4],
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    gs.start_round();
+    let mut round_over = false;
+    for fidx in 1..=5 {
+        let color = ALL_COLORS
+            .into_iter()
+            .find(|&c| gs.factories[fidx - 1].count(c) > 0)
+            .unwrap();
+        round_over = gs
+            .take_turn(&Move {
+                factory_idx: fidx,
+                color,
+                working_row: 5,
+            })
+            .unwrap();
+    }
+    assert!(
+        round_over,
+        "round should be over when all factories are empty"
+    );
+    assert!(!gs.finish_round().unwrap());
+    gs.start_round();
+    let _ = gs.current_player();
+}
+
+#[test]
+fn invalid_factory_idx_returns_err() {
+    let mut rng = ChaCha8Rng::from_seed([2; 32]);
+    let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
+    gs.start_round();
+    let res = gs.take_turn(&Move {
+        factory_idx: 99,
+        color: Color::Blue,
+        working_row: 0,
+    });
+    assert!(res.is_err());
+}
+
+#[test]
+fn start_round_increments_round_number_when_bag_empties() {
+    let mut rng = ChaCha8Rng::from_seed([3; 32]);
+    let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
+    gs.tile_bag.truncate(5);
+    gs.start_round();
+    assert_eq!(gs.round_number, 1);
+}
+
+#[test]
+fn start_round_draws_remaining_bag_before_refilling_from_box_lid() {
+    let mut rng = ChaCha8Rng::from_seed([0; 32]);
+    let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
+    gs.center.has_start = false;
+    gs.tile_bag = vec![Color::Blue; 4];
+    gs.box_lid = vec![Color::Red; 20];
+    assert!(!gs.finish_round().unwrap());
+    gs.start_round();
+    // All 4 tiles remaining in the bag must be drawn before box_lid is used.
+    assert_eq!(gs.remaining_tiles_this_round(Color::Blue), 4);
+}
+
+#[test]
+fn json_omits_rng_state_and_restores_without_rng() {
+    let mut rng = ChaCha8Rng::from_seed([4; 32]);
+    let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
+    gs.start_round();
+    let json = serde_json::to_string(&gs).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(
+        !parsed.as_object().unwrap().contains_key("rng"),
+        "serialized GameState should not leak rng state"
+    );
+    let _restored: GameState = serde_json::from_str(&json).unwrap();
 }

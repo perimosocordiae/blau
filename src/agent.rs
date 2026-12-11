@@ -82,7 +82,6 @@ struct TurnContext {
     remaining_by_color: [usize; 5],
     col_progress_sq: [i32; 5],
     color_progress_sq: [i32; 5],
-    raw_bonuses: i32,
     completed_grid: [[bool; 5]; 5],
     completed_round_score: i32,
     completed_bonuses: i32,
@@ -142,7 +141,6 @@ impl TurnContext {
             remaining_by_color: game.remaining_tiles_by_color(),
             col_progress_sq,
             color_progress_sq,
-            raw_bonuses,
             completed_grid,
             completed_round_score,
             completed_bonuses,
@@ -195,8 +193,11 @@ impl GreedyAgent {
             // Placing all tile(s) in the trash.
             num_trashed += num_tiles;
             // No need to simulate, we can score directly.
-            let score = (ctx.prev_score + total_penalty(num_trashed)).max(0)
-                + ctx.raw_bonuses;
+            let score = (ctx.prev_score
+                + ctx.completed_round_score
+                + total_penalty(num_trashed))
+            .max(0)
+                + ctx.completed_bonuses;
             return (score, bias);
         }
 
@@ -356,4 +357,33 @@ fn total_penalty(num_trashed: usize) -> i32 {
     // Prefix sums derived from `player_state::PENALTIES` ([-1, -1, -2, -2, -2, -3, -3]).
     const CUM_PENALTIES: [i32; 8] = [0, -1, -2, -4, -6, -8, -11, -14];
     CUM_PENALTIES[num_trashed.min(7)]
+}
+
+#[test]
+fn greedy_trash_move_preserves_completed_row_score() {
+    use crate::colors::Color;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    let mut rng = ChaCha8Rng::from_seed([7; 32]);
+    let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
+    gs.start_round();
+    // Give the current player two already-completed working rows (worth 3 pts).
+    let p = &mut gs.players[gs.curr_player_idx];
+    p.working_count[0] = 1;
+    p.working_color[0] = Color::Blue; // (0, 0) -> 1 pt
+    p.working_count[1] = 2;
+    p.working_color[1] = Color::Purple; // (1, 0) -> 2 pts (adjacent to (0, 0))
+
+    let agent = GreedyAgent::new();
+    let ctx = TurnContext::new(&gs);
+    let mv = gs.valid_moves()[0];
+    let trash_mv = Move {
+        factory_idx: mv.factory_idx,
+        color: mv.color,
+        working_row: 5,
+    };
+    let (trash_score, _) = agent.score_move(&gs, &ctx, &trash_mv, 1);
+    // Expected: 3 completed-row points minus 1 trash penalty = 2.
+    assert_eq!(trash_score, 2);
 }

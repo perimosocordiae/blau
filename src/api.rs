@@ -39,23 +39,23 @@ impl MoveMessage {
 }
 
 #[derive(Serialize)]
-struct TakeTurnMessage {
+struct TakeTurnMessage<'a> {
     #[serde(flatten)]
-    move_: MoveMessage,
+    move_: &'a MoveMessage,
     player_idx: usize,
     round_over: bool,
-    winner: Option<String>,
-    game_data: GameState,
+    winner: Option<&'a str>,
+    game_data: &'a GameState,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "action")]
 #[serde(rename_all = "lowercase")]
-enum GameMessage {
+enum GameMessage<'a> {
     Start { game_id: i64 },
     Tutor(MoveMessage),
-    Play(TakeTurnMessage),
-    End(TakeTurnMessage),
+    Play(TakeTurnMessage<'a>),
+    End(TakeTurnMessage<'a>),
 }
 
 pub struct BlauAPI {
@@ -84,24 +84,25 @@ impl BlauAPI {
             self.game_over = self.state.finish_round()?;
             if self.game_over {
                 let max_idx = self
-                    .player_scores()
+                    .state
+                    .players
                     .iter()
                     .enumerate()
-                    .max_by_key(|&(_idx, score)| score)
-                    .map(|(idx, _score)| idx)
+                    .max_by_key(|&(_idx, p)| (p.score(), p.num_full_rows()))
+                    .map(|(idx, _p)| idx)
                     .ok_or("No players to determine winner")?;
-                winner = Some(self.player_ids[max_idx].clone());
+                winner = Some(self.player_ids[max_idx].as_str());
             } else {
                 self.state.start_round();
             }
         }
         // Notify all human players of the action.
         let turn_msg = TakeTurnMessage {
-            move_: action.clone(),
+            move_: action,
             player_idx,
             round_over,
             winner,
-            game_data: self.state.clone(),
+            game_data: &self.state,
         };
         let msg = if self.game_over {
             GameMessage::End(turn_msg)
@@ -151,7 +152,7 @@ impl GameAPI for BlauAPI {
         let mut rng = rand::rng();
         let player_names: Vec<&str> =
             players.iter().map(|p| p.id.as_str()).collect();
-        let state = GameState::new(&player_names, &mut rng);
+        let state = GameState::new(&player_names, &mut rng)?;
         let player_ids = players.iter().map(|p| p.id.clone()).collect();
         let agents = players
             .iter()
@@ -285,4 +286,51 @@ fn exercise_api() {
     .unwrap();
     // One for us, one for the bot move, one for the tutor.
     assert_eq!(num_notices, 3);
+}
+
+#[test]
+fn init_rejects_empty_players() {
+    assert!(BlauAPI::init(&[], None).is_err());
+}
+
+#[test]
+fn winner_tie_breaks_by_full_rows() {
+    use crate::colors::Color;
+
+    let players = vec![
+        PlayerInfo::human("alice".into()),
+        PlayerInfo::human("bob".into()),
+    ];
+    let mut game = BlauAPI::init(&players, None).unwrap();
+    // Set up end of final round: only 1 tile left (in factory 1) to play.
+    game.state.curr_player_idx = 1; // bob's turn to take the final tile
+    // alice (idx 0): 4 tiles in row 0 + completed working row 0 -> 5 + 2 row bonus = 7 pts, 1 full row.
+    game.state.players[0].played_tiles[0] = [true, true, true, true, false];
+    game.state.players[0].working_count[0] = 1;
+    game.state.players[0].working_color[0] = Color::Purple; // col 4
+    // bob (idx 1): full col 0 (0 full rows) -> 7 col bonus = 7 pts, 0 full rows.
+    for row in &mut game.state.players[1].played_tiles {
+        row[0] = true;
+    }
+    // Put a single move remaining in the center (via restore JSON with only 1 Red tile in center).
+    let mut val: serde_json::Value = serde_json::to_value(&game.state).unwrap();
+    val["center"] = serde_json::json!({"Red": 1});
+    game.state = serde_json::from_value(val).unwrap();
+
+    let mut end_msg = String::new();
+    let mv = MoveMessage {
+        color: Color::Red as usize,
+        factory: 0,
+        working: 5, // trash -> -1 clamped to 0, + 7 col bonus = 7
+    };
+    game.process_action(&serde_json::to_string(&mv).unwrap(), |id, msg| {
+        if id == "alice" {
+            end_msg = msg.to_string();
+        }
+    })
+    .unwrap();
+    assert!(game.is_game_over());
+    assert_eq!(game.player_scores(), vec![7, 7]);
+    let parsed: serde_json::Value = serde_json::from_str(&end_msg).unwrap();
+    assert_eq!(parsed["winner"], "alice");
 }
