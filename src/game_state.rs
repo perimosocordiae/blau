@@ -2,7 +2,7 @@ use crate::colors::Color;
 use crate::player_move::Move;
 use crate::player_state::PlayerState;
 use rand::seq::SliceRandom;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
