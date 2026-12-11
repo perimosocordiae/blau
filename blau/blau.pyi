@@ -34,3 +34,10 @@ class BlauAgent:
         spec_json: str, num_branches: int = 6, max_depth: int = 1
     ) -> "BlauAgent": ...
     def choose_action(self, game: BlauState) -> BlauMove: ...
+
+
+def play_matchups(
+    matchups: list[list[BlauAgent]],
+    collect_features: bool = False,
+    num_threads: int | None = None,
+) -> tuple[list[list[int]], list[list[float]], list[list[float]], list[float]]: ...

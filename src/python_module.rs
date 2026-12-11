@@ -6,6 +6,7 @@ use crate::value_model::{
 };
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
+use std::sync::Arc;
 
 #[pyclass]
 struct BlauState {
@@ -122,7 +123,7 @@ impl BlauMove {
 
 #[pyclass(frozen)]
 struct BlauAgent {
-    ga: Box<dyn Agent + Send + Sync>,
+    ga: Arc<dyn Agent + Send + Sync>,
 }
 
 #[pymethods]
@@ -130,7 +131,7 @@ impl BlauAgent {
     #[new]
     fn new(difficulty: usize) -> Self {
         Self {
-            ga: create_agent(difficulty),
+            ga: Arc::from(create_agent(difficulty)),
         }
     }
 
@@ -145,7 +146,7 @@ impl BlauAgent {
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let model = spec.build().map_err(PyValueError::new_err)?;
         Ok(Self {
-            ga: Box::new(RoundPlanningAgent::with_value_model(
+            ga: Arc::new(RoundPlanningAgent::with_value_model(
                 num_branches,
                 max_depth,
                 model,
@@ -160,6 +161,133 @@ impl BlauAgent {
     }
 }
 
+type SingleGameResult = (Vec<i32>, Vec<f64>, Vec<Vec<f64>>, Vec<f64>);
+type BatchGameResult = (Vec<Vec<i32>>, Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<f64>);
+
+fn run_single_game(
+    agents: &[Arc<dyn Agent + Send + Sync>],
+    collect_features: bool,
+    rng: &mut impl rand::Rng,
+) -> Result<SingleGameResult, String> {
+    let n = agents.len();
+    let names: Vec<String> = (0..n).map(|i| format!("P{i}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut gs = game_state::GameState::new(&name_refs, rng)?;
+    let mut round_records: Vec<(
+        [f64; crate::value_model::NUM_FEATURES],
+        usize,
+    )> = Vec::new();
+    loop {
+        gs.start_round();
+        loop {
+            let mv = agents[gs.curr_player_idx].choose_action(&gs);
+            if gs.take_turn(&mv)? {
+                break;
+            }
+        }
+        if gs.finish_round()? {
+            break;
+        }
+        if collect_features {
+            for p in 0..n {
+                round_records.push((extract_features(&gs, p), p));
+            }
+        }
+    }
+    let scores: Vec<i32> = gs.players.iter().map(|p| p.score()).collect();
+    let margins: Vec<f64> = (0..n).map(|p| terminal_margin(&gs, p)).collect();
+    let mut features = Vec::with_capacity(round_records.len());
+    let mut targets = Vec::with_capacity(round_records.len());
+    for (feat, p) in round_records {
+        features.push(feat.to_vec());
+        targets.push(margins[p]);
+    }
+    Ok((scores, margins, features, targets))
+}
+
+#[pyfunction]
+#[pyo3(signature = (matchups, collect_features = false, num_threads = None))]
+fn play_matchups(
+    py: Python<'_>,
+    matchups: Vec<Vec<PyRef<'_, BlauAgent>>>,
+    collect_features: bool,
+    num_threads: Option<usize>,
+) -> PyResult<BatchGameResult> {
+    if matchups.is_empty() {
+        return Ok((vec![], vec![], vec![], vec![]));
+    }
+    let mut rust_matchups: Vec<Vec<Arc<dyn Agent + Send + Sync>>> =
+        Vec::with_capacity(matchups.len());
+    for m in matchups {
+        if m.is_empty() {
+            return Err(PyValueError::new_err(
+                "Each matchup must contain at least one agent.",
+            ));
+        }
+        rust_matchups.push(m.into_iter().map(|a| Arc::clone(&a.ga)).collect());
+    }
+    let threads = num_threads
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+        })
+        .clamp(1, rust_matchups.len());
+
+    let result: Result<BatchGameResult, String> = py.detach(|| {
+        let chunk_size = rust_matchups.len().div_ceil(threads);
+        let chunk_results: Vec<Result<BatchGameResult, String>> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = rust_matchups
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let mut rng = rand::rng();
+                            let mut scores = Vec::with_capacity(chunk.len());
+                            let mut margins = Vec::with_capacity(chunk.len());
+                            let mut features = Vec::new();
+                            let mut targets = Vec::new();
+                            for agents in chunk {
+                                let (sc, mg, ft, tg) = run_single_game(
+                                    agents,
+                                    collect_features,
+                                    &mut rng,
+                                )?;
+                                scores.push(sc);
+                                margins.push(mg);
+                                features.extend(ft);
+                                targets.extend(tg);
+                            }
+                            Ok((scores, margins, features, targets))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .map_err(|_| "worker thread panicked".to_string())?
+                    })
+                    .collect()
+            });
+
+        let mut all_scores = Vec::with_capacity(rust_matchups.len());
+        let mut all_margins = Vec::with_capacity(rust_matchups.len());
+        let mut all_features = Vec::new();
+        let mut all_targets = Vec::new();
+        for res in chunk_results {
+            let (sc, mg, ft, tg) = res?;
+            all_scores.extend(sc);
+            all_margins.extend(mg);
+            all_features.extend(ft);
+            all_targets.extend(tg);
+        }
+        Ok((all_scores, all_margins, all_features, all_targets))
+    });
+
+    result.map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn blau(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__doc__", "Blau's core game logic.")?;
@@ -167,5 +295,6 @@ fn blau(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BlauMove>()?;
     m.add_class::<BlauState>()?;
     m.add_class::<BlauAgent>()?;
+    m.add_function(wrap_pyfunction!(play_matchups, m)?)?;
     Ok(())
 }

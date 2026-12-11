@@ -21,7 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
-from blau import FEATURE_NAMES, BlauAgent, BlauState
+from blau import FEATURE_NAMES, BlauAgent, play_matchups
 
 jax.config.update("jax_enable_x64", True)
 
@@ -42,40 +42,23 @@ def collect_games(
     num_games: int,
     rng: np.random.Generator,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Play mixed 2/3/4-player games and collect non-terminal (features, margin)."""
-    features_list: list[list[float]] = []
-    targets_list: list[float] = []
-
+    """Play mixed 2/3/4-player games in parallel and collect (features, margin)."""
+    matchups: list[list[BlauAgent]] = []
     for game_idx in range(num_games):
         num_players = PLAYER_COUNTS[game_idx % len(PLAYER_COUNTS)]
-        names = [f"P{i}" for i in range(num_players)]
         agents: list[BlauAgent] = [champion]
         for _ in range(num_players - 1):
             if rng.random() < 0.5 or not opponent_pool:
                 agents.append(champion)
             else:
-                agents.append(opponent_pool[int(rng.integers(len(opponent_pool)))])
+                agents.append(
+                    opponent_pool[int(rng.integers(len(opponent_pool)))]
+                )
+        matchups.append(agents)
 
-        state = BlauState(names)
-        round_records: list[tuple[list[float], int]] = []
-        while True:
-            state.start_round()
-            while True:
-                ai = agents[state.curr_player_idx]
-                move = ai.choose_action(state)
-                if state.do_move(move):
-                    break
-            if state.finish_round():
-                break
-            # Record non-terminal post-round features for every player.
-            for p in range(num_players):
-                round_records.append((state.features(p), p))
-
-        margins = [state.terminal_margin(p) for p in range(num_players)]
-        for feat, p in round_records:
-            features_list.append(feat)
-            targets_list.append(margins[p])
-
+    _, _, features_list, targets_list = play_matchups(
+        matchups, collect_features=True
+    )
     x = np.asarray(features_list, dtype=np.float64)
     y = np.asarray(targets_list, dtype=np.float64)
     return x, y
@@ -86,31 +69,17 @@ def evaluate_head_to_head(
     champion: BlauAgent,
     num_games: int,
 ) -> tuple[float, float]:
-    """Evaluate candidate vs champion across 2/3/4-player games.
+    """Evaluate candidate vs champion across 2/3/4-player games in parallel.
 
     Returns (mean_margin, win_rate) for candidate.
     """
-    margins: list[float] = []
-    wins = 0.0
-    for game_idx in range(num_games):
-        num_players = PLAYER_COUNTS[game_idx % len(PLAYER_COUNTS)]
-        names = [f"P{i}" for i in range(num_players)]
-        agents = [candidate] + [champion] * (num_players - 1)
-        state = BlauState(names)
-        while True:
-            state.start_round()
-            while True:
-                move = agents[state.curr_player_idx].choose_action(state)
-                if state.do_move(move):
-                    break
-            if state.finish_round():
-                break
-        m = state.terminal_margin(0)
-        margins.append(m)
-        if m > 0:
-            wins += 1.0
-        elif m == 0:
-            wins += 0.5
+    matchups = [
+        [candidate] + [champion] * (PLAYER_COUNTS[i % len(PLAYER_COUNTS)] - 1)
+        for i in range(num_games)
+    ]
+    _, all_margins, _, _ = play_matchups(matchups, collect_features=False)
+    margins = np.asarray([m[0] for m in all_margins], dtype=np.float64)
+    wins = float(np.sum(margins > 0) + 0.5 * np.sum(margins == 0))
     return float(np.mean(margins)), wins / num_games
 
 
@@ -179,6 +148,57 @@ def export_model_json(
     return json.dumps(spec, indent=2)
 
 
+def import_model_json(
+    arch: str,
+    spec_json: str,
+    mean: np.ndarray,
+    std: np.ndarray,
+):
+    """Unfold raw ValueModelSpec JSON weights into standardized-input JAX params."""
+    spec = json.loads(spec_json)
+    if arch == "linear":
+        w_raw = np.asarray(spec["weights"], dtype=np.float64)
+        b_raw = float(spec["bias"])
+        w = w_raw * std
+        b = b_raw + float(np.dot(w_raw, mean))
+        return {"w": jnp.asarray(w), "b": jnp.array(b)}
+    layers = []
+    for idx, layer in enumerate(spec["layers"]):
+        in_dim = int(layer["in_dim"])
+        b_raw = np.asarray(layer["biases"], dtype=np.float64)
+        out_dim = len(b_raw)
+        w_raw = np.asarray(layer["weights"], dtype=np.float64).reshape(
+            (out_dim, in_dim)
+        )
+        if idx == 0:
+            w = w_raw * std[None, :]
+            b = b_raw + w_raw @ mean
+        else:
+            w, b = w_raw, b_raw
+        layers.append((jnp.asarray(w), jnp.asarray(b)))
+    return layers
+
+
+def make_lr_schedule(schedule_name: str, lr: float, total_steps: int):
+    total_steps = max(1, total_steps)
+    if schedule_name == "constant":
+        return optax.constant_schedule(lr)
+    if schedule_name == "cosine":
+        return optax.cosine_decay_schedule(
+            init_value=lr, decay_steps=total_steps
+        )
+    if schedule_name == "warmup_cosine":
+        warmup_steps = max(1, total_steps // 10)
+        return optax.warmup_cosine_decay_schedule(
+            init_value=lr * 0.05,
+            peak_value=lr,
+            warmup_steps=warmup_steps,
+            decay_steps=max(warmup_steps + 1, total_steps),
+            end_value=lr * 0.01,
+        )
+    raise ValueError(f"Unknown schedule: {schedule_name}")
+
+
 def train_model(
     arch: str,
     x: np.ndarray,
@@ -190,6 +210,8 @@ def train_model(
     lr: float,
     weight_decay: float,
     seed: int,
+    schedule_name: str = "cosine",
+    init_spec_json: str | None = None,
 ) -> tuple[str, float, float]:
     """Fit a Linear or MLP model on standardized features and return JSON + RMSEs."""
     rng = np.random.default_rng(seed)
@@ -212,12 +234,13 @@ def train_model(
 
     num_train = len(x_train)
     steps_per_epoch = max(1, (num_train + batch_size - 1) // batch_size)
-    schedule = optax.cosine_decay_schedule(
-        init_value=lr, decay_steps=max(1, epochs * steps_per_epoch)
-    )
-    params = init_params(
-        arch, x.shape[1], hidden_dims, jax.random.PRNGKey(seed)
-    )
+    schedule = make_lr_schedule(schedule_name, lr, epochs * steps_per_epoch)
+    if init_spec_json is not None:
+        params = import_model_json(arch, init_spec_json, mean, std)
+    else:
+        params = init_params(
+            arch, x.shape[1], hidden_dims, jax.random.PRNGKey(seed)
+        )
     optimizer = optax.adamw(learning_rate=schedule, weight_decay=weight_decay)
     opt_state = optimizer.init(params)
 
@@ -261,6 +284,11 @@ def main() -> None:
         help="Comma-separated hidden layer sizes for --arch mlp",
     )
     ap.add_argument("--loss", choices=["mse", "huber"], default="mse")
+    ap.add_argument(
+        "--schedule",
+        choices=["constant", "cosine", "warmup_cosine"],
+        default="cosine",
+    )
     ap.add_argument("--iterations", type=int, default=5)
     ap.add_argument("--games_per_iter", type=int, default=300)
     ap.add_argument("--eval_games", type=int, default=120)
@@ -339,6 +367,7 @@ def main() -> None:
             lr=args.lr,
             weight_decay=args.weight_decay,
             seed=args.seed + it,
+            schedule_name=args.schedule,
         )
         t_train = time.perf_counter() - t1
 
