@@ -4,8 +4,141 @@ use crate::player_state::PlayerState;
 use rand::seq::SliceRandom;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Factory([u8; 5]);
+
+impl Factory {
+    fn is_empty(&self) -> bool {
+        self.0 == [0; 5]
+    }
+
+    fn push(&mut self, color: Color) {
+        self.0[color as usize] += 1;
+    }
+
+    fn count(&self, color: Color) -> usize {
+        self.0[color as usize] as usize
+    }
+
+    fn clear(&mut self) {
+        self.0 = [0; 5];
+    }
+}
+
+impl Serialize for Factory {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let len: usize = self.0.iter().map(|&c| c as usize).sum();
+        let mut seq = serializer.serialize_seq(Some(len))?;
+        for (cidx, &count) in self.0.iter().enumerate() {
+            for _ in 0..count {
+                seq.serialize_element(&ALL_COLORS[cidx])?;
+            }
+        }
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Factory {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        let tiles = Vec::<Color>::deserialize(deserializer)?;
+        let mut factory = Factory::default();
+        for color in tiles {
+            if (color as usize) < 5 {
+                factory.push(color);
+            }
+        }
+        Ok(factory)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Center {
+    counts: [u8; 5],
+    has_start: bool,
+}
+
+impl Center {
+    fn new() -> Self {
+        Self {
+            counts: [0; 5],
+            has_start: true,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.has_start && self.counts == [0; 5]
+    }
+
+    fn get(&self, color: Color) -> usize {
+        if color == Color::Start {
+            usize::from(self.has_start)
+        } else if (color as usize) < 5 {
+            self.counts[color as usize] as usize
+        } else {
+            0
+        }
+    }
+
+    fn remove_color(&mut self, color: Color) {
+        self.counts[color as usize] = 0;
+    }
+
+    fn insert_start(&mut self) {
+        self.has_start = true;
+    }
+
+    fn remove_start(&mut self) -> bool {
+        let had = self.has_start;
+        self.has_start = false;
+        had
+    }
+}
+
+impl Serialize for Center {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let len = self.counts.iter().filter(|&&c| c > 0).count()
+            + usize::from(self.has_start);
+        let mut map = serializer.serialize_map(Some(len))?;
+        for (cidx, &count) in self.counts.iter().enumerate() {
+            if count > 0 {
+                map.serialize_entry(&ALL_COLORS[cidx], &(count as usize))?;
+            }
+        }
+        if self.has_start {
+            map.serialize_entry(&Color::Start, &1usize)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Center {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        let map = HashMap::<Color, usize>::deserialize(deserializer)?;
+        let mut center = Center::default();
+        for (color, count) in map {
+            if color == Color::Start {
+                center.has_start = count > 0;
+            } else if (color as usize) < 5 {
+                center.counts[color as usize] = count as u8;
+            }
+        }
+        Ok(center)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameState {
@@ -15,8 +148,8 @@ pub struct GameState {
     #[serde(skip_deserializing)]
     #[serde(serialize_with = "as_vec_len")]
     box_lid: Vec<Color>,
-    factories: Vec<Vec<Color>>,
-    center: HashMap<Color, usize>,
+    factories: Vec<Factory>,
+    center: Center,
     pub players: Vec<PlayerState>,
     start_player_idx: usize,
     pub curr_player_idx: usize,
@@ -50,13 +183,12 @@ impl GameState {
         tile_bag.shuffle(&mut my_rng);
         let players: Vec<PlayerState> =
             player_names.iter().map(|&p| PlayerState::new(p)).collect();
-        let mut center = HashMap::new();
-        center.insert(Color::Start, 1);
+        let center = Center::new();
         let num_factories = player_names.len() * 2 + 1;
         GameState {
             tile_bag,
             box_lid: vec![],
-            factories: vec![vec![]; num_factories],
+            factories: vec![Factory::default(); num_factories],
             center,
             players,
             start_player_idx: my_rng.random_range(0..player_names.len()),
@@ -79,21 +211,29 @@ impl GameState {
     }
 
     pub fn remaining_tiles_this_round(&self, color: Color) -> usize {
-        let mut count = 0;
+        let cidx = color as usize;
+        let mut count = self.center.counts[cidx] as usize;
         for factory in &self.factories {
-            count += factory.iter().filter(|&&c| c == color).count();
-        }
-        if let Some(&n) = self.center.get(&color) {
-            count += n;
+            count += factory.0[cidx] as usize;
         }
         count
+    }
+
+    pub fn remaining_tiles_by_color(&self) -> [usize; 5] {
+        let mut counts = self.center.counts.map(usize::from);
+        for factory in &self.factories {
+            for (total, &n) in counts.iter_mut().zip(&factory.0) {
+                *total += usize::from(n);
+            }
+        }
+        counts
     }
 
     pub fn start_round(&mut self) {
         self.curr_player_idx = self.start_player_idx;
         self.start_player_idx = self.players.len();
         // replace the start token in the center
-        self.center.insert(Color::Start, 1);
+        self.center.insert_start();
         // fill factories from the tile bag
         for factory in &mut self.factories {
             for _i in 0..4 {
@@ -114,16 +254,14 @@ impl GameState {
 
     pub fn num_tiles_taken(&self, m: &Move) -> Result<usize, String> {
         if m.is_from_center() {
-            if let Some(n) = self.center.get(&m.color) {
-                Ok(*n)
+            let n = self.center.get(m.color);
+            if n > 0 {
+                Ok(n)
             } else {
                 Err(format!("Color {:?} is not in the center.", m.color))
             }
         } else {
-            Ok(self.factories[m.factory_idx - 1]
-                .iter()
-                .filter(|&t| *t == m.color)
-                .count())
+            Ok(self.factories[m.factory_idx - 1].count(m.color))
         }
     }
 
@@ -148,12 +286,13 @@ impl GameState {
         )?;
         // Now safe to do mutations to game state.
         if m.is_from_center() {
-            self.center.remove(&m.color);
+            self.center.remove_color(m.color);
         } else {
             let factory = &mut self.factories[m.factory_idx - 1];
-            for t in factory.iter() {
-                if *t != m.color {
-                    *self.center.entry(*t).or_insert(0) += 1;
+            let taken = m.color as usize;
+            for (cidx, &count) in factory.0.iter().enumerate() {
+                if cidx != taken {
+                    self.center.counts[cidx] += count;
                 }
             }
             factory.clear();
@@ -161,7 +300,7 @@ impl GameState {
         if taking_start_token {
             self.start_player_idx = self.curr_player_idx;
             self.current_player_mut().send_to_trash(Color::Start, 1);
-            assert_eq!(self.center.remove(&Color::Start), Some(1));
+            assert!(self.center.remove_start());
         }
         // Check if the round is over.
         if self.is_round_over() {
@@ -202,38 +341,81 @@ impl GameState {
         self.players.iter().any(|p| p.num_full_rows() > 0)
     }
 
-    pub fn valid_moves(&self) -> Vec<Move> {
+    pub fn for_each_valid_move_with_count(
+        &self,
+        mut f: impl FnMut(Move, usize),
+    ) {
         let player = self.current_player();
-        let color_moves: Vec<Vec<usize>> =
-            ALL_COLORS.iter().map(|c| player.valid_moves(*c)).collect();
-        let mut result = vec![];
+        let color_masks = ALL_COLORS.map(|c| player.valid_rows_mask(c));
+        let mut emit_rows = |factory_idx: usize,
+                             color: Color,
+                             mut rows: u8,
+                             num_tiles: usize| {
+            while rows != 0 {
+                let working_row = rows.trailing_zeros() as usize;
+                rows &= rows - 1;
+                f(
+                    Move {
+                        factory_idx,
+                        color,
+                        working_row,
+                    },
+                    num_tiles,
+                );
+            }
+        };
         // Consider all colors from each factory.
         for (fidx, factory) in self.factories.iter().enumerate() {
-            for (cidx, c) in ALL_COLORS.iter().enumerate() {
-                if factory.iter().any(|t| t == c) {
-                    for row in color_moves[cidx].iter() {
-                        result.push(Move {
-                            factory_idx: fidx + 1,
-                            color: *c,
-                            working_row: *row,
-                        });
-                    }
+            if factory.is_empty() {
+                continue;
+            }
+            for (cidx, &count) in factory.0.iter().enumerate() {
+                if count > 0 {
+                    emit_rows(
+                        fidx + 1,
+                        ALL_COLORS[cidx],
+                        color_masks[cidx],
+                        usize::from(count),
+                    );
                 }
             }
         }
         // Consider all colors from the center.
-        for c in self.center.keys() {
-            if *c == Color::Start {
-                continue;
-            }
-            for row in color_moves[*c as usize].iter() {
-                result.push(Move {
-                    factory_idx: 0,
-                    color: *c,
-                    working_row: *row,
-                });
+        for (cidx, &count) in self.center.counts.iter().enumerate() {
+            if count > 0 {
+                emit_rows(
+                    0,
+                    ALL_COLORS[cidx],
+                    color_masks[cidx],
+                    usize::from(count),
+                );
             }
         }
+    }
+
+    pub fn valid_moves(&self) -> Vec<Move> {
+        let mut result = Vec::with_capacity(64);
+        self.for_each_valid_move_with_count(|m, _| result.push(m));
         result
+    }
+}
+
+#[test]
+fn json_roundtrip_factories_and_center() {
+    let mut rng = ChaCha8Rng::from_seed([42; 32]);
+    let mut gs = GameState::new(&["A", "B"], &mut rng);
+    gs.start_round();
+    let mv = gs.valid_moves()[0];
+    gs.take_turn(&mv).unwrap();
+    let json = serde_json::to_string(&gs).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(parsed["factories"].is_array());
+    assert!(parsed["center"].is_object());
+    let restored: GameState = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.center.counts, gs.center.counts);
+    assert_eq!(restored.center.has_start, gs.center.has_start);
+    assert_eq!(restored.factories.len(), gs.factories.len());
+    for (a, b) in restored.factories.iter().zip(&gs.factories) {
+        assert_eq!(a.0, b.0);
     }
 }

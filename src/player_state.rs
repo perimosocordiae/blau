@@ -14,9 +14,9 @@ pub struct PlayerState {
 }
 
 pub static PENALTIES: [i32; 7] = [-1, -1, -2, -2, -2, -3, -3];
-static ROW_BONUS: i32 = 2;
-static COL_BONUS: i32 = 7;
-static KIND_BONUS: i32 = 10;
+pub const ROW_BONUS: i32 = 2;
+pub const COL_BONUS: i32 = 7;
+pub const KIND_BONUS: i32 = 10;
 
 pub fn played_column(row: usize, color: Color) -> usize {
     (color as usize + row) % 5
@@ -96,6 +96,32 @@ pub fn col_bonus(grid: &PlayGrid) -> i32 {
 
 pub fn kind_bonus(grid: &PlayGrid) -> i32 {
     full_kinds(grid) * KIND_BONUS
+}
+
+pub fn all_bonuses(grid: &PlayGrid) -> i32 {
+    let mut full_row_count = 0;
+    let mut col_counts = [0u8; 5];
+    let mut kind_counts = [0u8; 5];
+    for (r, row) in grid.iter().enumerate() {
+        let mut row_full = true;
+        for (c, &played) in row.iter().enumerate() {
+            if played {
+                col_counts[c] += 1;
+                kind_counts[(c + 5 - r) % 5] += 1;
+            } else {
+                row_full = false;
+            }
+        }
+        if row_full {
+            full_row_count += 1;
+        }
+    }
+    let full_col_count = col_counts.iter().filter(|&&n| n == 5).count() as i32;
+    let full_kind_count =
+        kind_counts.iter().filter(|&&n| n == 5).count() as i32;
+    full_row_count * ROW_BONUS
+        + full_col_count * COL_BONUS
+        + full_kind_count * KIND_BONUS
 }
 
 impl PlayerState {
@@ -231,16 +257,27 @@ impl PlayerState {
         self.scores.push(kind_bonus(&self.played_tiles));
     }
 
-    pub fn valid_moves(&self, c: Color) -> Vec<usize> {
-        let mut result = vec![5]; // trashing is always valid
+    pub fn valid_rows_mask(&self, c: Color) -> u8 {
+        let mut mask = 1u8 << 5; // trashing is always valid
         for row in 0..5 {
             let w_color = self.working_color[row];
             if (w_color == c || w_color == Color::Blank)
                 && !self.is_played(row, c)
                 && self.working_count[row] <= row
             {
-                result.push(row);
+                mask |= 1u8 << row;
             }
+        }
+        mask
+    }
+
+    pub fn valid_moves(&self, c: Color) -> Vec<usize> {
+        let mut rows = self.valid_rows_mask(c);
+        let mut result = Vec::with_capacity(6);
+        while rows != 0 {
+            let row = rows.trailing_zeros() as usize;
+            rows &= rows - 1;
+            result.push(row);
         }
         result
     }
