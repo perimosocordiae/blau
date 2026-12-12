@@ -145,18 +145,25 @@ V1_FEATURE_MAPPING: list[str] = [
 
 
 def adapt_spec_to_current_features(spec_json: str) -> str:
-    """Zero-pad a v1 (11-feature) Linear/MLP checkpoint into current FEATURE_NAMES."""
+    """Zero-pad an older (11-feature v1 or prefix-compatible v2) checkpoint into FEATURE_NAMES."""
     spec = json.loads(spec_json)
     target_dim = len(FEATURE_NAMES)
     name_to_idx = {name: i for i, name in enumerate(FEATURE_NAMES)}
-    col_map = [name_to_idx[name] for name in V1_FEATURE_MAPPING]
+    v1_map = [name_to_idx[name] for name in V1_FEATURE_MAPPING]
+
+    def resolve_col_map(old_dim: int) -> list[int]:
+        if old_dim == len(v1_map):
+            return v1_map
+        if old_dim < target_dim:
+            # Prefix-compatible feature set (e.g. 46 v2 features -> 53 v3 features).
+            return list(range(old_dim))
+        raise ValueError(f"Unsupported feature count: {old_dim} > {target_dim}")
 
     if spec.get("type") == "linear":
         old_w = spec["weights"]
         if len(old_w) == target_dim:
             return spec_json
-        if len(old_w) != len(col_map):
-            raise ValueError(f"Unsupported linear feature count: {len(old_w)}")
+        col_map = resolve_col_map(len(old_w))
         new_w = [0.0] * target_dim
         for old_i, new_i in enumerate(col_map):
             new_w[new_i] = old_w[old_i]
@@ -168,8 +175,7 @@ def adapt_spec_to_current_features(spec_json: str) -> str:
         old_in = int(layer0["in_dim"])
         if old_in == target_dim:
             return spec_json
-        if old_in != len(col_map):
-            raise ValueError(f"Unsupported MLP input dim: {old_in}")
+        col_map = resolve_col_map(old_in)
         out_dim = len(layer0["biases"])
         old_w = np.asarray(layer0["weights"], dtype=np.float64).reshape(
             (out_dim, old_in)
@@ -202,8 +208,9 @@ def build_anchors(
         adapted = adapt_spec_to_current_features(winner_path.read_text())
         anchors["anchor_prev_rollout"] = make_agent(adapted, 6, 1)
         if search_plies is not None:
+            # Keep previous champion anchored on its original rollout-based adversarial search.
             anchors["anchor_prev_adv"] = make_agent(
-                adapted, num_branches, max_depth, search_plies
+                adapted, 4, 0, search_plies=3, tactical_moves=True
             )
     return anchors
 
@@ -403,17 +410,25 @@ def run_arena(args) -> None:
         latest = ckpt_dir / f"{c.id}_latest.json"
         contender_specs[c.id] = latest.read_text() if latest.exists() else None
 
+    def make_contender_agent(spec_json: str) -> BlauAgent:
+        return make_agent(
+            spec_json,
+            args.num_branches,
+            args.max_depth,
+            search_plies=args.search_plies,
+            root_branches=args.root_branches,
+            two_player_plies=args.two_player_plies,
+            tactical_moves=args.tactical_moves,
+            direct_eval=args.direct_eval,
+            value_order_interior=args.value_order_interior,
+        )
+
     # Load Hall-of-Fame agents.
     hof_agents: dict[str, BlauAgent] = {}
     for entry in hof:
         p = state_dir / entry["path"]
         if p.exists():
-            hof_agents[entry["id"]] = make_agent(
-                p.read_text(),
-                args.num_branches,
-                args.max_depth,
-                args.search_plies,
-            )
+            hof_agents[entry["id"]] = make_contender_agent(p.read_text())
 
     # Build current agent pool for contenders (untrained ones start as ScoreValueModel).
     score_spec = json.dumps({"type": "score"})
@@ -422,9 +437,7 @@ def run_arena(args) -> None:
         out: dict[str, BlauAgent] = {}
         for c in contenders:
             spec = contender_specs[c.id] or score_spec
-            out[c.id] = make_agent(
-                spec, args.num_branches, args.max_depth, args.search_plies
-            )
+            out[c.id] = make_contender_agent(spec)
         return out
 
     contender_agents = build_contender_agents()
@@ -448,7 +461,10 @@ def run_arena(args) -> None:
             picks = rng.choice(anchor_ids, size=n, p=probs)
             seed_matchups.append([anchors[str(aid)] for aid in picks])
         _, _, feats, targets = play_matchups(
-            seed_matchups, collect_features=True, num_threads=args.num_threads
+            seed_matchups,
+            collect_features=True,
+            num_threads=args.num_threads,
+            collect_mid_round=args.direct_eval,
         )
         replay_x = np.asarray(feats, dtype=np.float64)
         replay_y = np.asarray(targets, dtype=np.float64)
@@ -494,9 +510,7 @@ def run_arena(args) -> None:
                 init_spec_json=contender_specs[c.id],
             )
             contender_specs[c.id] = spec_json
-            contender_agents[c.id] = make_agent(
-                spec_json, args.num_branches, args.max_depth, args.search_plies
-            )
+            contender_agents[c.id] = make_contender_agent(spec_json)
             atomic_write_text(ckpt_dir / f"{c.id}_latest.json", spec_json + "\n")
             train_metrics[c.id] = {
                 "train_rmse": round(tr_rmse, 4),
@@ -517,6 +531,7 @@ def run_arena(args) -> None:
             agent_matchups,
             collect_features=True,
             num_threads=args.num_threads,
+            collect_mid_round=args.direct_eval,
         )
         t_play = time.perf_counter() - t_play0
         total_games += len(seat_ids)
@@ -749,6 +764,19 @@ def main() -> None:
         type=int,
         default=None,
         help="Enable adversarial search (2p Alpha-Beta / 3-4p Max^n) with this many plies",
+    )
+    p_run.add_argument("--root_branches", type=int, default=None)
+    p_run.add_argument("--two_player_plies", type=int, default=None)
+    p_run.add_argument("--tactical_moves", action="store_true")
+    p_run.add_argument(
+        "--direct_eval",
+        action="store_true",
+        help="Evaluate mid-round leaves directly with ValueModel (no Greedy rollouts) and train on mid-round states",
+    )
+    p_run.add_argument(
+        "--value_order_interior",
+        action="store_true",
+        help="Also rank interior-node moves directly with ValueModel (100%% Greedy-free)",
     )
     p_run.add_argument("--num_threads", type=int, default=None)
     p_run.add_argument("--save_replay_every", type=int, default=5)

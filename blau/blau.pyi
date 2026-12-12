@@ -38,6 +38,8 @@ class BlauAgent:
         root_branches: int | None = None,
         two_player_plies: int | None = None,
         tactical_moves: bool = False,
+        direct_eval: bool = False,
+        value_order_interior: bool = False,
     ) -> "BlauAgent": ...
     def choose_action(self, game: BlauState) -> BlauMove: ...
 
@@ -46,4 +48,5 @@ def play_matchups(
     matchups: list[list[BlauAgent]],
     collect_features: bool = False,
     num_threads: int | None = None,
+    collect_mid_round: bool = False,
 ) -> tuple[list[list[int]], list[list[float]], list[list[float]], list[float]]: ...

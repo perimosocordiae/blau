@@ -406,6 +406,8 @@ pub struct AdversarialSearchAgent {
     max_plies: usize,
     two_player_plies: usize,
     tactical_moves: bool,
+    direct_eval: bool,
+    value_order_interior: bool,
     greedy: GreedyAgent,
     value_model: Box<dyn ValueModel>,
 }
@@ -422,6 +424,8 @@ impl AdversarialSearchAgent {
             max_plies,
             two_player_plies: max_plies,
             tactical_moves: false,
+            direct_eval: false,
+            value_order_interior: false,
             greedy: GreedyAgent::new(),
             value_model: Box::new(value_model),
         }
@@ -439,6 +443,23 @@ impl AdversarialSearchAgent {
 
     pub fn with_tactical_moves(mut self, tactical_moves: bool) -> Self {
         self.tactical_moves = tactical_moves;
+        self
+    }
+
+    /// Evaluate mid-round leaves directly with `ValueModel` (no `GreedyAgent`
+    /// rollouts) and rank root moves directly with 1-ply `ValueModel`.
+    pub fn with_direct_eval(mut self, direct_eval: bool) -> Self {
+        self.direct_eval = direct_eval;
+        self
+    }
+
+    /// Also use direct 1-ply `ValueModel` ordering at interior nodes (making
+    /// search 100% `GreedyAgent`-free when combined with `direct_eval`).
+    pub fn with_value_order_interior(
+        mut self,
+        value_order_interior: bool,
+    ) -> Self {
+        self.value_order_interior = value_order_interior;
         self
     }
 
@@ -526,6 +547,40 @@ impl AdversarialSearchAgent {
         top.into_iter().map(|(m, _)| m).collect()
     }
 
+    /// Rank all unique legal moves directly with 1-ply `ValueModel` evaluation
+    /// (zero `GreedyAgent` pruning) and return the top `limit` descending.
+    fn value_ordered_moves(&self, game: &GameState, limit: usize) -> Vec<Move> {
+        let curr = game.curr_player_idx;
+        let is_2p = game.players.len() == 2;
+        let mut scored: Vec<(Move, f64)> = Vec::with_capacity(48);
+        game.for_each_unique_valid_move_with_count(|m, _| {
+            let mut ng = game.clone();
+            if ng.take_turn(&m).unwrap() {
+                ng.finish_round().unwrap();
+            }
+            let val = if is_2p {
+                self.eval_two_player(&ng, curr)
+            } else {
+                self.value_model.evaluate(&ng, curr)
+            };
+            scored.push((m, val));
+        });
+        if scored.is_empty() {
+            panic!("No moves to choose from! GameState: {:?}", game);
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored.truncate(limit);
+        scored.into_iter().map(|(m, _)| m).collect()
+    }
+
+    fn interior_moves(&self, game: &GameState) -> Vec<Move> {
+        if self.value_order_interior {
+            self.value_ordered_moves(game, self.num_branches)
+        } else {
+            self.ordered_candidate_moves(game, self.num_branches, false)
+        }
+    }
+
     fn finish_via_rollout(&self, game: &mut GameState) {
         loop {
             let m = self.greedy.choose_action(game);
@@ -552,6 +607,9 @@ impl AdversarialSearchAgent {
     ) -> f64 {
         let curr = game.curr_player_idx;
         if plies == 0 {
+            if self.direct_eval {
+                return self.eval_two_player(game, curr);
+            }
             let mut ng = game.clone();
             self.finish_via_rollout(&mut ng);
             return self.eval_two_player(&ng, curr);
@@ -571,8 +629,7 @@ impl AdversarialSearchAgent {
             }
         }
 
-        let moves =
-            self.ordered_candidate_moves(game, self.num_branches, false);
+        let moves = self.interior_moves(game);
         let mut best = f64::NEG_INFINITY;
         for m in moves {
             let mut ng = game.clone();
@@ -621,14 +678,18 @@ impl AdversarialSearchAgent {
     fn maxn(&self, game: &GameState, plies: usize) -> Vec<f64> {
         let curr = game.curr_player_idx;
         if plies == 0 {
+            if self.direct_eval {
+                return (0..game.players.len())
+                    .map(|p| self.value_model.evaluate(game, p))
+                    .collect();
+            }
             let mut ng = game.clone();
             self.finish_via_rollout(&mut ng);
             return (0..ng.players.len())
                 .map(|p| self.value_model.evaluate(&ng, p))
                 .collect();
         }
-        let moves =
-            self.ordered_candidate_moves(game, self.num_branches, false);
+        let moves = self.interior_moves(game);
         let mut best_vec: Option<Vec<f64>> = None;
         for m in moves {
             let mut ng = game.clone();
@@ -651,11 +712,15 @@ impl AdversarialSearchAgent {
 impl Agent for AdversarialSearchAgent {
     fn choose_action(&self, game: &GameState) -> Move {
         let curr = game.curr_player_idx;
-        let moves = self.ordered_candidate_moves(
-            game,
-            self.root_branches,
-            self.tactical_moves,
-        );
+        let moves = if self.direct_eval {
+            self.value_ordered_moves(game, self.root_branches)
+        } else {
+            self.ordered_candidate_moves(
+                game,
+                self.root_branches,
+                self.tactical_moves,
+            )
+        };
         if game.players.len() == 2 {
             let mut tt = HashMap::new();
             let mut best_move = moves[0];
@@ -765,6 +830,80 @@ fn adversarial_search_plays_2p_and_4p_rounds() {
             }
         }
         gs.finish_round().unwrap();
+    }
+}
+
+#[test]
+fn alpha_beta_matches_unpruned_minimax_direct_eval() {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    let mut rng = ChaCha8Rng::from_seed([77; 32]);
+    let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
+    gs.start_round();
+
+    for value_order in [false, true] {
+        let agent =
+            AdversarialSearchAgent::new(4, 3, LinearValueModel::default())
+                .with_direct_eval(true)
+                .with_value_order_interior(value_order);
+        let mut tt = HashMap::new();
+        let ab_val =
+            agent.negamax(&gs, 3, f64::NEG_INFINITY, f64::INFINITY, &mut tt);
+
+        fn unpruned(
+            a: &AdversarialSearchAgent,
+            g: &GameState,
+            plies: usize,
+        ) -> f64 {
+            let curr = g.curr_player_idx;
+            if plies == 0 {
+                return a.eval_two_player(g, curr);
+            }
+            a.interior_moves(g)
+                .into_iter()
+                .map(|m| {
+                    let mut ng = g.clone();
+                    if ng.take_turn(&m).unwrap() {
+                        ng.finish_round().unwrap();
+                        a.eval_two_player(&ng, curr)
+                    } else {
+                        -unpruned(a, &ng, plies - 1)
+                    }
+                })
+                .max_by(f64::total_cmp)
+                .unwrap()
+        }
+        let ref_val = unpruned(&agent, &gs, 3);
+        assert!(
+            (ab_val - ref_val).abs() < 1e-12,
+            "value_order={value_order}: {ab_val} vs {ref_val}"
+        );
+    }
+}
+
+#[test]
+fn direct_eval_plays_2p_and_4p_rounds() {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    for value_order in [false, true] {
+        for names in [&["A", "B"][..], &["A", "B", "C", "D"][..]] {
+            let mut rng = ChaCha8Rng::from_seed([103; 32]);
+            let mut gs = GameState::new(names, &mut rng).unwrap();
+            let agent =
+                AdversarialSearchAgent::new(4, 2, LinearValueModel::default())
+                    .with_direct_eval(true)
+                    .with_value_order_interior(value_order);
+            gs.start_round();
+            loop {
+                let m = agent.choose_action(&gs);
+                if gs.take_turn(&m).unwrap() {
+                    break;
+                }
+            }
+            gs.finish_round().unwrap();
+        }
     }
 }
 

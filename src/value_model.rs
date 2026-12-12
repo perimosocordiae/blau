@@ -1,6 +1,7 @@
+use crate::colors::Color;
 use crate::game_state::GameState;
 use crate::player_state::{
-    PlayerState, all_bonuses, played_column, score_tile,
+    PENALTIES, PlayerState, all_bonuses, played_column, score_tile,
 };
 use serde::{Deserialize, Serialize};
 
@@ -136,10 +137,26 @@ pub enum Feature {
     TwoPlayerXOppTotal,
     /// `(1.0 if 2p else 0.0) * (LeadOppBonusThreat + LeadOppWorkingPot)`.
     TwoPlayerXOppThreats,
+
+    // --- Mid-round table & turn-order features (all 0.0 post-round) ---
+    /// Total playable tiles still remaining on factories + center this round.
+    TableTilesRemaining,
+    /// 1.0 if the start token is still available in the center, else 0.0.
+    StartTokenOnTable,
+    /// Count of my unfinished working rows completable from current table tiles.
+    MyCompletableNowCnt,
+    /// Sum of `score_tile` potential for my unfinished rows completable this round.
+    MyCompletableNowPot,
+    /// Remaining tiles needed in my unfinished rows that CANNOT be finished this round.
+    MyUncompletableNowRem,
+    /// Sum of `score_tile` potential for lead opponent's rows completable this round.
+    LeadOppCompletableNowPot,
+    /// Normalized turn order right now while table tiles remain (1.0 = acting now).
+    TurnDistanceNow,
 }
 
 /// Number of features produced by [`extract_features`].
-pub const NUM_FEATURES: usize = Feature::TwoPlayerXOppThreats as usize + 1;
+pub const NUM_FEATURES: usize = Feature::TurnDistanceNow as usize + 1;
 
 /// Human-readable names corresponding to each [`Feature`] index.
 pub const FEATURE_NAMES: [&str; NUM_FEATURES] = [
@@ -189,6 +206,13 @@ pub const FEATURE_NAMES: [&str; NUM_FEATURES] = [
     "endgame_win_sign",
     "two_player_x_opp_total",
     "two_player_x_opp_threats",
+    "table_tiles_remaining",
+    "start_token_on_table",
+    "my_completable_now_cnt",
+    "my_completable_now_pot",
+    "my_uncompletable_now_rem",
+    "lead_opp_completable_now_pot",
+    "turn_distance_now",
 ];
 
 /// Exact terminal evaluation for a finished game: final score margin against
@@ -222,6 +246,55 @@ pub fn terminal_margin(game: &GameState, my_idx: usize) -> f64 {
     }
 }
 
+/// Virtual post-round snapshot of a player without mutating `GameState`.
+///
+/// Post-round (after `finish_round`), this is a no-op copy of `played_tiles`,
+/// `working_count`, `working_color`, and `projected_score`. Mid-round, it
+/// virtually places completed working rows onto the wall and applies current
+/// floor-line penalties so `extract_features` works seamlessly at any ply.
+struct PlayerPreview {
+    grid: [[bool; 5]; 5],
+    working_count: [usize; 5],
+    working_color: [Color; 5],
+    proj_score: i32,
+}
+
+fn preview_player(game: &GameState, p: &PlayerState) -> PlayerPreview {
+    let mut grid = p.played_tiles;
+    let mut working_count = p.working_count;
+    let mut working_color = p.working_color;
+    let mut round_score = 0i32;
+    let mut any_changed = false;
+
+    for row in 0..5 {
+        if working_count[row] > row && working_color[row].is_movable() {
+            let col = played_column(row, working_color[row]);
+            grid[row][col] = true;
+            round_score += score_tile(&grid, row, col);
+            working_count[row] = 0;
+            working_color[row] = Color::Blank;
+            any_changed = true;
+        }
+    }
+    if !p.trashed_tiles.is_empty() {
+        let n = p.trashed_tiles.len().min(PENALTIES.len());
+        round_score += PENALTIES[..n].iter().sum::<i32>();
+        any_changed = true;
+    }
+
+    let proj_score = if any_changed {
+        (p.score() + round_score).max(0) + all_bonuses(&grid)
+    } else {
+        projected_score(game, p)
+    };
+    PlayerPreview {
+        grid,
+        working_count,
+        working_color,
+        proj_score,
+    }
+}
+
 struct BoardSummary {
     row_counts: [i32; 5],
     col_counts: [i32; 5],
@@ -232,12 +305,12 @@ struct BoardSummary {
     rows_at_4: i32,
 }
 
-fn summarize_board(p: &PlayerState) -> BoardSummary {
+fn summarize_grid(grid: &[[bool; 5]; 5]) -> BoardSummary {
     let mut row_counts = [0i32; 5];
     let mut col_counts = [0i32; 5];
     let mut color_counts = [0i32; 5];
     let mut center_weight = 0i32;
-    for (r, row) in p.played_tiles.iter().enumerate() {
+    for (r, row) in grid.iter().enumerate() {
         for (c, &played) in row.iter().enumerate() {
             if played {
                 row_counts[r] += 1;
@@ -270,11 +343,11 @@ fn sq_incomplete(counts: [i32; 5]) -> f64 {
         .sum()
 }
 
-/// Public remaining tile supply per color (`20 - tiles on all walls and working rows`).
-fn public_remaining_supply(game: &GameState) -> [i32; 5] {
+/// Public remaining tile supply per color (`20 - tiles on preview walls and unfinished working rows`).
+fn public_remaining_supply(previews: &[PlayerPreview]) -> [i32; 5] {
     let mut used = [0i32; 5];
-    for p in &game.players {
-        for (r, row) in p.played_tiles.iter().enumerate() {
+    for p in previews {
+        for (r, row) in p.grid.iter().enumerate() {
             for (c, &played) in row.iter().enumerate() {
                 if played {
                     used[(c + 5 - r) % 5] += 1;
@@ -290,17 +363,25 @@ fn public_remaining_supply(game: &GameState) -> [i32; 5] {
     used.map(|u| (20 - u).max(0))
 }
 
-/// Extracts a fixed-size feature vector describing a post-round `GameState`
-/// from the perspective of player `my_idx`.
+/// Extracts a fixed-size feature vector describing a mid-round or post-round
+/// `GameState` from the perspective of player `my_idx`.
 pub fn extract_features(
     game: &GameState,
     my_idx: usize,
 ) -> [f64; NUM_FEATURES] {
     let n_players = game.players.len();
-    let me = &game.players[my_idx];
-    let my_proj = projected_score(game, me);
-    let my_board = summarize_board(me);
-    let supply = public_remaining_supply(game);
+    let previews: Vec<PlayerPreview> = game
+        .players
+        .iter()
+        .map(|p| preview_player(game, p))
+        .collect();
+    let me = &previews[my_idx];
+    let my_proj = me.proj_score;
+    let my_board = summarize_grid(&me.grid);
+    let supply = public_remaining_supply(&previews);
+    let table_by_color = game.remaining_tiles_by_color();
+    let table_total: usize = table_by_color.iter().sum();
+    let is_mid_round = table_total > 0;
 
     // Opponent summaries and lead opponent identification.
     let mut lead_opp_idx: Option<usize> = None;
@@ -310,11 +391,11 @@ pub fn extract_features(
     let mut max_opp_rows_at_4 = 0i32;
     let mut opp_color_demand = [0i32; 5];
 
-    for (i, p) in game.players.iter().enumerate() {
+    for (i, p) in previews.iter().enumerate() {
         if i == my_idx {
             continue;
         }
-        let proj = projected_score(game, p);
+        let proj = p.proj_score;
         opp_proj_sum += proj;
         opp_count += 1;
         if proj > max_opp_proj {
@@ -322,7 +403,7 @@ pub fn extract_features(
             lead_opp_idx = Some(i);
         }
         let rows4 = p
-            .played_tiles
+            .grid
             .iter()
             .filter(|row| row.iter().filter(|&&b| b).count() == 4)
             .count() as i32;
@@ -348,12 +429,15 @@ pub fn extract_features(
     let lead_opp_bias = max_opp_total - avg_opp_total;
     let smooth_win_margin = (score_margin / 10.0).tanh();
 
-    let is_start_player =
-        if !game.is_finished() && game.start_player_idx() == my_idx {
-            1.0
-        } else {
-            0.0
-        };
+    let start_taken = !game.is_start_token_available();
+    let is_start_player = if !game.is_finished()
+        && (!is_mid_round || start_taken)
+        && game.start_player_idx() == my_idx
+    {
+        1.0
+    } else {
+        0.0
+    };
     let turn_advantage = if n_players > 1 {
         let dist = (my_idx + n_players - game.start_player_idx()) % n_players;
         1.0 - dist as f64 / (n_players - 1) as f64
@@ -373,10 +457,13 @@ pub fn extract_features(
     let mut my_working_supply_adv = 0.0;
     let mut my_working_opp_contention = 0.0;
     let mut my_dead_end_colors = 0.0;
+    let mut my_completable_now_cnt = 0.0;
+    let mut my_completable_now_pot = 0.0;
+    let mut my_uncompletable_now_rem = 0.0;
 
     let mut unfinished_count = 0usize;
     let mut ind_working_pts = 0i32;
-    let mut chain_grid = me.played_tiles;
+    let mut chain_grid = me.grid;
     let mut tog_working_pts = 0i32;
 
     for r in 0..5 {
@@ -393,7 +480,7 @@ pub fn extract_features(
 
         if color.is_movable() {
             let col = played_column(r, color);
-            let pot = score_tile(&me.played_tiles, r, col);
+            let pot = score_tile(&me.grid, r, col);
             ind_working_pts += pot;
             chain_grid[r][col] = true;
             tog_working_pts += score_tile(&chain_grid, r, col);
@@ -416,6 +503,14 @@ pub fn extract_features(
             if supply[cidx] < rem_i32 {
                 my_dead_end_colors += 1.0;
             }
+            if is_mid_round {
+                if table_by_color[cidx] >= rem {
+                    my_completable_now_cnt += 1.0;
+                    my_completable_now_pot += pot as f64;
+                } else {
+                    my_uncompletable_now_rem += rem as f64;
+                }
+            }
         }
     }
     let my_working_chain_synergy = if unfinished_count >= 2 {
@@ -430,7 +525,7 @@ pub fn extract_features(
         let cnt = my_board.col_counts[col];
         if (3..5).contains(&cnt) {
             let mut cost = 0usize;
-            for (r, row) in me.played_tiles.iter().enumerate() {
+            for (r, row) in me.grid.iter().enumerate() {
                 if !row[col] {
                     cost += r + 1;
                 }
@@ -448,7 +543,7 @@ pub fn extract_features(
             let mut cost = 0usize;
             for r in 0..5 {
                 let col = (cidx + r) % 5;
-                if !me.played_tiles[r][col] {
+                if !me.grid[r][col] {
                     let already = if me.working_color[r] as usize == cidx {
                         me.working_count[r]
                     } else {
@@ -469,9 +564,10 @@ pub fn extract_features(
     let mut lead_opp_working_pot = 0.0;
     let mut lead_working_supply_adv = 0.0;
     let mut lead_opp_dead_end_colors = 0.0;
+    let mut lead_opp_completable_now_pot = 0.0;
     if let Some(lidx) = lead_opp_idx {
-        let lead = &game.players[lidx];
-        let lb = summarize_board(lead);
+        let lead = &previews[lidx];
+        let lb = summarize_grid(&lead.grid);
         lead_opp_bonus_threat =
             (7 * lb.cols_at_4 + 10 * lb.colors_at_4 + 2 * lb.rows_at_4) as f64;
         for r in 0..5 {
@@ -479,16 +575,20 @@ pub fn extract_features(
             let color = lead.working_color[r];
             if count > 0 && color.is_movable() {
                 let limit = r + 1;
-                let rem = limit.saturating_sub(count) as i32;
+                let rem = limit.saturating_sub(count);
+                let rem_i32 = rem as i32;
                 let cidx = color as usize;
+                let col = played_column(r, color);
+                let pot = score_tile(&lead.grid, r, col) as f64;
                 if count * 2 >= limit {
-                    let col = played_column(r, color);
-                    lead_opp_working_pot +=
-                        score_tile(&lead.played_tiles, r, col) as f64;
+                    lead_opp_working_pot += pot;
                 }
-                lead_working_supply_adv += (supply[cidx] - rem) as f64;
-                if supply[cidx] < rem {
+                lead_working_supply_adv += (supply[cidx] - rem_i32) as f64;
+                if supply[cidx] < rem_i32 {
                     lead_opp_dead_end_colors += 1.0;
+                }
+                if is_mid_round && table_by_color[cidx] >= rem {
+                    lead_opp_completable_now_pot += pot;
                 }
             }
         }
@@ -509,6 +609,12 @@ pub fn extract_features(
         0.0
     };
     let two_p = if n_players == 2 { 1.0 } else { 0.0 };
+    let turn_distance_now = if is_mid_round && n_players > 1 {
+        let dist = (my_idx + n_players - game.curr_player_idx) % n_players;
+        1.0 - dist as f64 / (n_players - 1) as f64
+    } else {
+        0.0
+    };
 
     let mut features = [0.0; NUM_FEATURES];
     features[Feature::ProjectedScore as usize] = my_proj as f64;
@@ -563,6 +669,20 @@ pub fn extract_features(
     features[Feature::TwoPlayerXOppTotal as usize] = two_p * max_opp_total;
     features[Feature::TwoPlayerXOppThreats as usize] =
         two_p * (lead_opp_bonus_threat + lead_opp_working_pot);
+    features[Feature::TableTilesRemaining as usize] = table_total as f64;
+    features[Feature::StartTokenOnTable as usize] =
+        if is_mid_round && game.is_start_token_available() {
+            1.0
+        } else {
+            0.0
+        };
+    features[Feature::MyCompletableNowCnt as usize] = my_completable_now_cnt;
+    features[Feature::MyCompletableNowPot as usize] = my_completable_now_pot;
+    features[Feature::MyUncompletableNowRem as usize] =
+        my_uncompletable_now_rem;
+    features[Feature::LeadOppCompletableNowPot as usize] =
+        lead_opp_completable_now_pot;
+    features[Feature::TurnDistanceNow as usize] = turn_distance_now;
     features
 }
 
@@ -834,5 +954,34 @@ mod tests {
         assert!(json.contains(r#""type":"linear""#));
         let parsed: ValueModelSpec = serde_json::from_str(&json).unwrap();
         let _model = parsed.build().unwrap();
+    }
+
+    #[test]
+    fn mid_round_features_preview_completed_rows_and_zero_post_round() {
+        let mut rng = ChaCha8Rng::from_seed([15; 32]);
+        let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
+        gs.start_round();
+        // Give player 0 a completed row 0 (1 pt) and 1 trashed tile (-1 pt -> 0 net)
+        // plus completed row 1 (2 pts adjacent -> 1 net).
+        gs.players[0].working_count[0] = 1;
+        gs.players[0].working_color[0] = Color::Blue; // (0, 0) -> 1 pt
+        gs.players[0].working_count[1] = 2;
+        gs.players[0].working_color[1] = Color::Purple; // (1, 0) -> 2 pts
+        gs.players[0].send_to_trash(Color::Start, 1); // -1 pt
+
+        let f_mid = extract_features(&gs, 0);
+        assert_eq!(f_mid[Feature::ProjectedScore as usize], 2.0);
+        assert_eq!(f_mid[Feature::TableTilesRemaining as usize], 20.0);
+        assert_eq!(f_mid[Feature::StartTokenOnTable as usize], 1.0);
+        let expected_turn = if gs.curr_player_idx == 0 { 1.0 } else { 0.0 };
+        assert_eq!(f_mid[Feature::TurnDistanceNow as usize], expected_turn);
+
+        // Post-round (after emptying table), all mid-round features must be 0.
+        let gs_post = GameState::new(&["A", "B"], &mut rng).unwrap();
+        let f_post = extract_features(&gs_post, 0);
+        assert_eq!(f_post[Feature::TableTilesRemaining as usize], 0.0);
+        assert_eq!(f_post[Feature::StartTokenOnTable as usize], 0.0);
+        assert_eq!(f_post[Feature::MyCompletableNowCnt as usize], 0.0);
+        assert_eq!(f_post[Feature::TurnDistanceNow as usize], 0.0);
     }
 }

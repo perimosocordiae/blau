@@ -146,7 +146,10 @@ impl BlauAgent {
         root_branches = None,
         two_player_plies = None,
         tactical_moves = false,
+        direct_eval = false,
+        value_order_interior = false,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn from_model_json(
         spec_json: &str,
         num_branches: usize,
@@ -155,6 +158,8 @@ impl BlauAgent {
         root_branches: Option<usize>,
         two_player_plies: Option<usize>,
         tactical_moves: bool,
+        direct_eval: bool,
+        value_order_interior: bool,
     ) -> PyResult<Self> {
         let spec: ValueModelSpec = serde_json::from_str(spec_json)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -163,7 +168,9 @@ impl BlauAgent {
         {
             let mut agent =
                 AdversarialSearchAgent::new(num_branches, plies, model)
-                    .with_tactical_moves(tactical_moves);
+                    .with_tactical_moves(tactical_moves)
+                    .with_direct_eval(direct_eval)
+                    .with_value_order_interior(value_order_interior);
             if let Some(rb) = root_branches {
                 agent = agent.with_root_branches(rb);
             }
@@ -194,6 +201,7 @@ type BatchGameResult = (Vec<Vec<i32>>, Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<f64>);
 fn run_single_game(
     agents: &[Arc<dyn Agent + Send + Sync>],
     collect_features: bool,
+    collect_mid_round: bool,
     rng: &mut impl rand::Rng,
 ) -> Result<SingleGameResult, String> {
     let n = agents.len();
@@ -204,12 +212,22 @@ fn run_single_game(
         [f64; crate::value_model::NUM_FEATURES],
         usize,
     )> = Vec::new();
+    let mut turn_counter = 0usize;
     loop {
         gs.start_round();
         loop {
             let mv = agents[gs.curr_player_idx].choose_action(&gs);
             if gs.take_turn(&mv)? {
                 break;
+            }
+            turn_counter += 1;
+            if collect_features
+                && collect_mid_round
+                && turn_counter.is_multiple_of(2)
+            {
+                for p in 0..n {
+                    round_records.push((extract_features(&gs, p), p));
+                }
             }
         }
         if gs.finish_round()? {
@@ -233,12 +251,13 @@ fn run_single_game(
 }
 
 #[pyfunction]
-#[pyo3(signature = (matchups, collect_features = false, num_threads = None))]
+#[pyo3(signature = (matchups, collect_features = false, num_threads = None, collect_mid_round = false))]
 fn play_matchups(
     py: Python<'_>,
     matchups: Vec<Vec<PyRef<'_, BlauAgent>>>,
     collect_features: bool,
     num_threads: Option<usize>,
+    collect_mid_round: bool,
 ) -> PyResult<BatchGameResult> {
     if matchups.is_empty() {
         return Ok((vec![], vec![], vec![], vec![]));
@@ -278,6 +297,7 @@ fn play_matchups(
                                 let (sc, mg, ft, tg) = run_single_game(
                                     agents,
                                     collect_features,
+                                    collect_mid_round,
                                     &mut rng,
                                 )?;
                                 scores.push(sc);

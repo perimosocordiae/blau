@@ -33,12 +33,22 @@ def make_agent(
     num_branches: int,
     max_depth: int,
     search_plies: int | None = None,
+    root_branches: int | None = None,
+    two_player_plies: int | None = None,
+    tactical_moves: bool = False,
+    direct_eval: bool = False,
+    value_order_interior: bool = False,
 ) -> BlauAgent:
     return BlauAgent.from_model_json(
         spec_json,
         num_branches=num_branches,
         max_depth=max_depth,
         search_plies=search_plies,
+        root_branches=root_branches,
+        two_player_plies=two_player_plies,
+        tactical_moves=tactical_moves,
+        direct_eval=direct_eval,
+        value_order_interior=value_order_interior,
     )
 
 
