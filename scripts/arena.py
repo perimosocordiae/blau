@@ -185,7 +185,9 @@ def adapt_spec_to_current_features(spec_json: str) -> str:
 
 
 def build_anchors(
-    num_branches: int = 6, max_depth: int = 1
+    num_branches: int = 6,
+    max_depth: int = 1,
+    search_plies: int | None = None,
 ) -> dict[str, BlauAgent]:
     anchors = {
         "anchor_l0": BlauAgent(0),
@@ -193,10 +195,16 @@ def build_anchors(
         "anchor_l2": BlauAgent(2),
         "anchor_l3": BlauAgent(3),
     }
-    winner_path = Path(__file__).resolve().parent.parent / "models" / "arena_winner.json"
+    winner_path = (
+        Path(__file__).resolve().parent.parent / "models" / "arena_winner.json"
+    )
     if winner_path.exists():
         adapted = adapt_spec_to_current_features(winner_path.read_text())
-        anchors["anchor_exp1"] = make_agent(adapted, num_branches, max_depth)
+        anchors["anchor_prev_rollout"] = make_agent(adapted, 6, 1)
+        if search_plies is not None:
+            anchors["anchor_prev_adv"] = make_agent(
+                adapted, num_branches, max_depth, search_plies
+            )
     return anchors
 
 
@@ -343,7 +351,9 @@ def run_arena(args) -> None:
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
-    anchors = build_anchors(args.num_branches, args.max_depth)
+    anchors = build_anchors(
+        args.num_branches, args.max_depth, args.search_plies
+    )
     anchor_ids = list(anchors.keys())
 
     if state_file.exists():
@@ -399,7 +409,10 @@ def run_arena(args) -> None:
         p = state_dir / entry["path"]
         if p.exists():
             hof_agents[entry["id"]] = make_agent(
-                p.read_text(), args.num_branches, args.max_depth
+                p.read_text(),
+                args.num_branches,
+                args.max_depth,
+                args.search_plies,
             )
 
     # Build current agent pool for contenders (untrained ones start as ScoreValueModel).
@@ -409,7 +422,9 @@ def run_arena(args) -> None:
         out: dict[str, BlauAgent] = {}
         for c in contenders:
             spec = contender_specs[c.id] or score_spec
-            out[c.id] = make_agent(spec, args.num_branches, args.max_depth)
+            out[c.id] = make_agent(
+                spec, args.num_branches, args.max_depth, args.search_plies
+            )
         return out
 
     contender_agents = build_contender_agents()
@@ -420,10 +435,11 @@ def run_arena(args) -> None:
         seed_matchups = []
         base_weights = {
             "anchor_l0": 0.05,
-            "anchor_l1": 0.10,
-            "anchor_l2": 0.25,
-            "anchor_l3": 0.30,
-            "anchor_exp1": 0.30,
+            "anchor_l1": 0.05,
+            "anchor_l2": 0.15,
+            "anchor_l3": 0.15,
+            "anchor_prev_rollout": 0.25,
+            "anchor_prev_adv": 0.35,
         }
         probs = np.array([base_weights.get(aid, 0.1) for aid in anchor_ids])
         probs /= probs.sum()
@@ -479,7 +495,7 @@ def run_arena(args) -> None:
             )
             contender_specs[c.id] = spec_json
             contender_agents[c.id] = make_agent(
-                spec_json, args.num_branches, args.max_depth
+                spec_json, args.num_branches, args.max_depth, args.search_plies
             )
             atomic_write_text(ckpt_dir / f"{c.id}_latest.json", spec_json + "\n")
             train_metrics[c.id] = {
@@ -728,6 +744,12 @@ def main() -> None:
     p_run.add_argument("--elo_k", type=float, default=8.0)
     p_run.add_argument("--num_branches", type=int, default=6)
     p_run.add_argument("--max_depth", type=int, default=1)
+    p_run.add_argument(
+        "--search_plies",
+        type=int,
+        default=None,
+        help="Enable adversarial search (2p Alpha-Beta / 3-4p Max^n) with this many plies",
+    )
     p_run.add_argument("--num_threads", type=int, default=None)
     p_run.add_argument("--save_replay_every", type=int, default=5)
     p_run.add_argument("--plot_every", type=int, default=5)

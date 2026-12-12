@@ -29,10 +29,16 @@ PLAYER_COUNTS = (2, 3, 4)
 
 
 def make_agent(
-    spec_json: str, num_branches: int, max_depth: int
+    spec_json: str,
+    num_branches: int,
+    max_depth: int,
+    search_plies: int | None = None,
 ) -> BlauAgent:
     return BlauAgent.from_model_json(
-        spec_json, num_branches=num_branches, max_depth=max_depth
+        spec_json,
+        num_branches=num_branches,
+        max_depth=max_depth,
+        search_plies=search_plies,
     )
 
 

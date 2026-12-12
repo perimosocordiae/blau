@@ -31,7 +31,10 @@ class BlauAgent:
     def __init__(self, difficulty: int) -> None: ...
     @staticmethod
     def from_model_json(
-        spec_json: str, num_branches: int = 6, max_depth: int = 1
+        spec_json: str,
+        num_branches: int = 6,
+        max_depth: int = 1,
+        search_plies: int | None = None,
     ) -> "BlauAgent": ...
     def choose_action(self, game: BlauState) -> BlauMove: ...
 

@@ -363,6 +363,23 @@ impl GameState {
         &self,
         mut f: impl FnMut(Move, usize),
     ) {
+        self.for_each_valid_move_inner(false, &mut f);
+    }
+
+    /// Like [`Self::for_each_valid_move_with_count`], but skips factories
+    /// whose tile multiset is identical to an earlier factory (exact symmetry).
+    pub fn for_each_unique_valid_move_with_count(
+        &self,
+        mut f: impl FnMut(Move, usize),
+    ) {
+        self.for_each_valid_move_inner(true, &mut f);
+    }
+
+    fn for_each_valid_move_inner(
+        &self,
+        dedup_factories: bool,
+        f: &mut impl FnMut(Move, usize),
+    ) {
         let player = self.current_player();
         let color_masks = ALL_COLORS.map(|c| player.valid_rows_mask(c));
         let mut emit_rows = |factory_idx: usize,
@@ -385,6 +402,13 @@ impl GameState {
         // Consider all colors from each factory.
         for (fidx, factory) in self.factories.iter().enumerate() {
             if factory.is_empty() {
+                continue;
+            }
+            if dedup_factories
+                && self.factories[..fidx]
+                    .iter()
+                    .any(|prev| prev.0 == factory.0)
+            {
                 continue;
             }
             for (cidx, &count) in factory.0.iter().enumerate() {

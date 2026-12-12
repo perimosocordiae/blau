@@ -23,19 +23,26 @@ def main():
     ap.add_argument("--test_model", type=Path, default=None)
     ap.add_argument("--num_branches", type=int, default=6)
     ap.add_argument("--max_depth", type=int, default=1)
+    ap.add_argument("--base_search_plies", type=int, default=None)
+    ap.add_argument("--test_search_plies", type=int, default=None)
     args = ap.parse_args()
 
-    def make_agent(level: int, model_path: Path | None) -> BlauAgent:
+    def make_agent(
+        level: int, model_path: Path | None, search_plies: int | None
+    ) -> BlauAgent:
         if model_path is not None:
             return BlauAgent.from_model_json(
                 model_path.read_text(),
                 num_branches=args.num_branches,
                 max_depth=args.max_depth,
+                search_plies=search_plies,
             )
         return BlauAgent(level)
 
-    agents = [make_agent(args.test_level, args.test_model)] + [
-        make_agent(args.base_level, args.base_model)
+    agents = [
+        make_agent(args.test_level, args.test_model, args.test_search_plies)
+    ] + [
+        make_agent(args.base_level, args.base_model, args.base_search_plies)
         for _ in range(args.num_players - 1)
     ]
     agent_names = ["Test", "B", "C", "D"][: args.num_players]

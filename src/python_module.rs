@@ -1,4 +1,6 @@
-use crate::agent::{Agent, RoundPlanningAgent, create_agent};
+use crate::agent::{
+    AdversarialSearchAgent, Agent, RoundPlanningAgent, create_agent,
+};
 use crate::game_state;
 use crate::player_move;
 use crate::value_model::{
@@ -136,22 +138,27 @@ impl BlauAgent {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (spec_json, num_branches = 6, max_depth = 1))]
+    #[pyo3(signature = (spec_json, num_branches = 6, max_depth = 1, search_plies = None))]
     fn from_model_json(
         spec_json: &str,
         num_branches: usize,
         max_depth: usize,
+        search_plies: Option<usize>,
     ) -> PyResult<Self> {
         let spec: ValueModelSpec = serde_json::from_str(spec_json)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let model = spec.build().map_err(PyValueError::new_err)?;
-        Ok(Self {
-            ga: Arc::new(RoundPlanningAgent::with_value_model(
+        let ga: Arc<dyn Agent + Send + Sync> = if let Some(plies) = search_plies
+        {
+            Arc::new(AdversarialSearchAgent::new(num_branches, plies, model))
+        } else {
+            Arc::new(RoundPlanningAgent::with_value_model(
                 num_branches,
                 max_depth,
                 model,
-            )),
-        })
+            ))
+        };
+        Ok(Self { ga })
     }
 
     fn choose_action(&self, game: PyRef<'_, BlauState>) -> BlauMove {

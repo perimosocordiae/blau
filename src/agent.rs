@@ -64,7 +64,7 @@ impl Agent for GreedyAgent {
     fn choose_action(&self, game: &GameState) -> Move {
         let ctx = TurnContext::new(game);
         let mut best: Option<(Move, (i32, i32))> = None;
-        game.for_each_valid_move_with_count(|m, num_tiles| {
+        game.for_each_unique_valid_move_with_count(|m, num_tiles| {
             let score = self.score_move(game, &ctx, &m, num_tiles);
             if best.is_none_or(|(_, best_score)| score >= best_score) {
                 best = Some((m, score));
@@ -333,7 +333,7 @@ impl RoundPlanningAgent {
         let ctx = TurnContext::new(game);
         let mut top: Vec<(Move, (i32, i32))> =
             Vec::with_capacity(self.num_branches);
-        game.for_each_valid_move_with_count(|m, num_tiles| {
+        game.for_each_unique_valid_move_with_count(|m, num_tiles| {
             let score = self.greedy.score_move(game, &ctx, &m, num_tiles);
             if top.len() < self.num_branches {
                 top.push((m, score));
@@ -373,6 +373,249 @@ fn total_penalty(num_trashed: usize) -> i32 {
     // Prefix sums derived from `player_state::PENALTIES` ([-1, -1, -2, -2, -2, -3, -3]).
     const CUM_PENALTIES: [i32; 8] = [0, -1, -2, -4, -6, -8, -11, -14];
     CUM_PENALTIES[num_trashed.min(7)]
+}
+
+/// Adversarial within-round search agent using a [`ValueModel`] at round end.
+///
+/// - In 2-player games, runs exact Negamax with Alpha-Beta pruning over the
+///   symmetrized value `0.5 * (V(me) - V(opp))`.
+/// - In 3+ player games, runs Max^n search where every player maximizes their
+///   own `ValueModel` value.
+/// - Beyond `max_plies` plies (when a round has not ended yet), finishes the
+///   round via a fast `GreedyAgent` rollout.
+pub struct AdversarialSearchAgent {
+    num_branches: usize,
+    max_plies: usize,
+    greedy: GreedyAgent,
+    value_model: Box<dyn ValueModel>,
+}
+
+impl AdversarialSearchAgent {
+    pub fn new(
+        num_branches: usize,
+        max_plies: usize,
+        value_model: impl ValueModel + 'static,
+    ) -> Self {
+        Self {
+            num_branches,
+            max_plies,
+            greedy: GreedyAgent::new(),
+            value_model: Box::new(value_model),
+        }
+    }
+
+    fn ordered_candidate_moves(&self, game: &GameState) -> Vec<Move> {
+        let ctx = TurnContext::new(game);
+        let mut top: Vec<(Move, (i32, i32))> =
+            Vec::with_capacity(self.num_branches);
+        game.for_each_unique_valid_move_with_count(|m, num_tiles| {
+            let score = self.greedy.score_move(game, &ctx, &m, num_tiles);
+            if top.len() < self.num_branches {
+                top.push((m, score));
+            } else if let Some((min_idx, &(_, min_score))) =
+                top.iter().enumerate().min_by_key(|(_, (_, s))| *s)
+                && score > min_score
+            {
+                top[min_idx] = (m, score);
+            }
+        });
+        if top.is_empty() {
+            panic!("No moves to choose from! GameState: {:?}", game);
+        }
+        // Order descending so best moves are searched first for alpha-beta pruning.
+        top.sort_by_key(|a| std::cmp::Reverse(a.1));
+        top.into_iter().map(|(m, _)| m).collect()
+    }
+
+    fn finish_via_rollout(&self, game: &mut GameState) {
+        loop {
+            let m = self.greedy.choose_action(game);
+            if game.take_turn(&m).unwrap() {
+                game.finish_round().unwrap();
+                return;
+            }
+        }
+    }
+
+    fn eval_two_player(&self, game: &GameState, perspective: usize) -> f64 {
+        let opp = 1 - perspective;
+        0.5 * (self.value_model.evaluate(game, perspective)
+            - self.value_model.evaluate(game, opp))
+    }
+
+    fn negamax(
+        &self,
+        game: &GameState,
+        plies: usize,
+        mut alpha: f64,
+        beta: f64,
+    ) -> f64 {
+        let curr = game.curr_player_idx;
+        if plies == 0 {
+            let mut ng = game.clone();
+            self.finish_via_rollout(&mut ng);
+            return self.eval_two_player(&ng, curr);
+        }
+        let moves = self.ordered_candidate_moves(game);
+        let mut best = f64::NEG_INFINITY;
+        for m in moves {
+            let mut ng = game.clone();
+            let val = if ng.take_turn(&m).unwrap() {
+                ng.finish_round().unwrap();
+                self.eval_two_player(&ng, curr)
+            } else {
+                -self.negamax(&ng, plies - 1, -beta, -alpha)
+            };
+            if val > best {
+                best = val;
+            }
+            if val > alpha {
+                alpha = val;
+            }
+            if alpha >= beta {
+                break;
+            }
+        }
+        best
+    }
+
+    fn maxn(&self, game: &GameState, plies: usize) -> Vec<f64> {
+        let curr = game.curr_player_idx;
+        if plies == 0 {
+            let mut ng = game.clone();
+            self.finish_via_rollout(&mut ng);
+            return (0..ng.players.len())
+                .map(|p| self.value_model.evaluate(&ng, p))
+                .collect();
+        }
+        let moves = self.ordered_candidate_moves(game);
+        let mut best_vec: Option<Vec<f64>> = None;
+        for m in moves {
+            let mut ng = game.clone();
+            let vals = if ng.take_turn(&m).unwrap() {
+                ng.finish_round().unwrap();
+                (0..ng.players.len())
+                    .map(|p| self.value_model.evaluate(&ng, p))
+                    .collect()
+            } else {
+                self.maxn(&ng, plies - 1)
+            };
+            if best_vec.as_ref().is_none_or(|b| vals[curr] > b[curr]) {
+                best_vec = Some(vals);
+            }
+        }
+        best_vec.unwrap()
+    }
+}
+
+impl Agent for AdversarialSearchAgent {
+    fn choose_action(&self, game: &GameState) -> Move {
+        let curr = game.curr_player_idx;
+        let moves = self.ordered_candidate_moves(game);
+        if game.players.len() == 2 {
+            let mut best_move = moves[0];
+            let mut alpha = f64::NEG_INFINITY;
+            for m in moves {
+                let mut ng = game.clone();
+                let val = if ng.take_turn(&m).unwrap() {
+                    ng.finish_round().unwrap();
+                    self.eval_two_player(&ng, curr)
+                } else {
+                    -self.negamax(
+                        &ng,
+                        self.max_plies.saturating_sub(1),
+                        f64::NEG_INFINITY,
+                        -alpha,
+                    )
+                };
+                if val > alpha {
+                    alpha = val;
+                    best_move = m;
+                }
+            }
+            best_move
+        } else {
+            let mut best_move = moves[0];
+            let mut best_val = f64::NEG_INFINITY;
+            for m in moves {
+                let mut ng = game.clone();
+                let val = if ng.take_turn(&m).unwrap() {
+                    ng.finish_round().unwrap();
+                    self.value_model.evaluate(&ng, curr)
+                } else {
+                    let vals = self.maxn(&ng, self.max_plies.saturating_sub(1));
+                    vals[curr]
+                };
+                if val > best_val {
+                    best_val = val;
+                    best_move = m;
+                }
+            }
+            best_move
+        }
+    }
+}
+
+#[test]
+fn alpha_beta_matches_unpruned_minimax() {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    let mut rng = ChaCha8Rng::from_seed([99; 32]);
+    let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
+    gs.start_round();
+    let agent = AdversarialSearchAgent::new(4, 3, LinearValueModel::default());
+
+    let ab_val = agent.negamax(&gs, 3, f64::NEG_INFINITY, f64::INFINITY);
+    // Unpruned reference minimax (passing wide bounds at every ply).
+    fn unpruned(
+        a: &AdversarialSearchAgent,
+        g: &GameState,
+        plies: usize,
+    ) -> f64 {
+        let curr = g.curr_player_idx;
+        if plies == 0 {
+            let mut ng = g.clone();
+            a.finish_via_rollout(&mut ng);
+            return a.eval_two_player(&ng, curr);
+        }
+        a.ordered_candidate_moves(g)
+            .into_iter()
+            .map(|m| {
+                let mut ng = g.clone();
+                if ng.take_turn(&m).unwrap() {
+                    ng.finish_round().unwrap();
+                    a.eval_two_player(&ng, curr)
+                } else {
+                    -unpruned(a, &ng, plies - 1)
+                }
+            })
+            .max_by(f64::total_cmp)
+            .unwrap()
+    }
+    let ref_val = unpruned(&agent, &gs, 3);
+    assert!((ab_val - ref_val).abs() < 1e-12, "{ab_val} vs {ref_val}");
+}
+
+#[test]
+fn adversarial_search_plays_2p_and_4p_rounds() {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    for names in [&["A", "B"][..], &["A", "B", "C", "D"][..]] {
+        let mut rng = ChaCha8Rng::from_seed([101; 32]);
+        let mut gs = GameState::new(names, &mut rng).unwrap();
+        let agent =
+            AdversarialSearchAgent::new(4, 2, LinearValueModel::default());
+        gs.start_round();
+        loop {
+            let m = agent.choose_action(&gs);
+            if gs.take_turn(&m).unwrap() {
+                break;
+            }
+        }
+        gs.finish_round().unwrap();
+    }
 }
 
 #[test]
