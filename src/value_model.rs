@@ -9,11 +9,25 @@ use serde::{Deserialize, Serialize};
 /// `GameState::finish_round`) from the perspective of player `my_idx`.
 pub trait ValueModel: Send + Sync {
     fn evaluate(&self, game: &GameState, my_idx: usize) -> f64;
+
+    /// Evaluates `game` for all players (`0..game.players.len()`), allowing
+    /// implementations to share per-state feature computation across players.
+    fn evaluate_all(&self, game: &GameState) -> [f64; 4] {
+        let mut out = [0.0; 4];
+        for (p, slot) in out.iter_mut().take(game.players.len()).enumerate() {
+            *slot = self.evaluate(game, p);
+        }
+        out
+    }
 }
 
 impl ValueModel for Box<dyn ValueModel> {
     fn evaluate(&self, game: &GameState, my_idx: usize) -> f64 {
         (**self).evaluate(game, my_idx)
+    }
+
+    fn evaluate_all(&self, game: &GameState) -> [f64; 4] {
+        (**self).evaluate_all(game)
     }
 }
 
@@ -153,10 +167,22 @@ pub enum Feature {
     LeadOppCompletableNowPot,
     /// Normalized turn order right now while table tiles remain (1.0 = acting now).
     TurnDistanceNow,
+    /// Total playable tiles currently sitting in the center (0 post-round).
+    CenterTilesTotal,
+    /// Largest single-color tile group currently in the center (0 post-round).
+    CenterMaxGroup,
+    /// Count of non-empty factories remaining this round (0 post-round).
+    NonEmptyFactories,
+    /// Current floor-line tile count for `my_idx` (0 post-round; captures marginal trash penalty).
+    MyTrashCountNow,
+    /// Table tiles whose color cannot legally enter any of my unfinished working rows.
+    MyPoisonTableTiles,
+    /// Total empty slots left across my unfinished working rows right now (0 post-round).
+    MyRemainingWorkingCap,
 }
 
 /// Number of features produced by [`extract_features`].
-pub const NUM_FEATURES: usize = Feature::TurnDistanceNow as usize + 1;
+pub const NUM_FEATURES: usize = Feature::MyRemainingWorkingCap as usize + 1;
 
 /// Human-readable names corresponding to each [`Feature`] index.
 pub const FEATURE_NAMES: [&str; NUM_FEATURES] = [
@@ -213,6 +239,12 @@ pub const FEATURE_NAMES: [&str; NUM_FEATURES] = [
     "my_uncompletable_now_rem",
     "lead_opp_completable_now_pot",
     "turn_distance_now",
+    "center_tiles_total",
+    "center_max_group",
+    "non_empty_factories",
+    "my_trash_count_now",
+    "my_poison_table_tiles",
+    "my_remaining_working_cap",
 ];
 
 /// Exact terminal evaluation for a finished game: final score margin against
@@ -252,11 +284,23 @@ pub fn terminal_margin(game: &GameState, my_idx: usize) -> f64 {
 /// `working_count`, `working_color`, and `projected_score`. Mid-round, it
 /// virtually places completed working rows onto the wall and applies current
 /// floor-line penalties so `extract_features` works seamlessly at any ply.
+#[derive(Clone, Copy)]
 struct PlayerPreview {
     grid: [[bool; 5]; 5],
     working_count: [usize; 5],
     working_color: [Color; 5],
     proj_score: i32,
+}
+
+impl Default for PlayerPreview {
+    fn default() -> Self {
+        Self {
+            grid: [[false; 5]; 5],
+            working_count: [0; 5],
+            working_color: [Color::Blank; 5],
+            proj_score: 0,
+        }
+    }
 }
 
 fn preview_player(game: &GameState, p: &PlayerState) -> PlayerPreview {
@@ -295,6 +339,7 @@ fn preview_player(game: &GameState, p: &PlayerState) -> PlayerPreview {
     }
 }
 
+#[derive(Clone, Copy, Default)]
 struct BoardSummary {
     row_counts: [i32; 5],
     col_counts: [i32; 5],
@@ -343,24 +388,62 @@ fn sq_incomplete(counts: [i32; 5]) -> f64 {
         .sum()
 }
 
-/// Public remaining tile supply per color (`20 - tiles on preview walls and unfinished working rows`).
-fn public_remaining_supply(previews: &[PlayerPreview]) -> [i32; 5] {
-    let mut used = [0i32; 5];
-    for p in previews {
-        for (r, row) in p.grid.iter().enumerate() {
-            for (c, &played) in row.iter().enumerate() {
-                if played {
-                    used[(c + 5 - r) % 5] += 1;
+/// Stack-allocated per-state summaries shared across all players when
+/// evaluating a position (zero heap allocations).
+struct SharedEvalContext {
+    n_players: usize,
+    previews: [PlayerPreview; 4],
+    boards: [BoardSummary; 4],
+    supply: [i32; 5],
+    table_by_color: [usize; 5],
+    table_total: usize,
+    center_total: usize,
+    center_max_group: usize,
+    non_empty_factories: usize,
+}
+
+impl SharedEvalContext {
+    fn new(game: &GameState) -> Self {
+        let n_players = game.players.len();
+        debug_assert!(n_players <= 4);
+        let mut previews = [PlayerPreview::default(); 4];
+        let mut boards = [BoardSummary::default(); 4];
+        let mut used = [0i32; 5];
+        for (i, p) in game.players.iter().enumerate() {
+            let preview = preview_player(game, p);
+            let board = summarize_grid(&preview.grid);
+            for (u, &c) in used.iter_mut().zip(&board.color_counts) {
+                *u += c;
+            }
+            for (&count, &color) in
+                preview.working_count.iter().zip(&preview.working_color)
+            {
+                if count > 0 && color.is_movable() {
+                    used[color as usize] += count as i32;
                 }
             }
+            previews[i] = preview;
+            boards[i] = board;
         }
-        for (&count, &color) in p.working_count.iter().zip(&p.working_color) {
-            if count > 0 && color.is_movable() {
-                used[color as usize] += count as i32;
-            }
+        let supply = used.map(|u| (20 - u).max(0));
+        let (table_by_color, center_by_color, non_empty_factories) =
+            game.table_summary();
+        let table_total: usize = table_by_color.iter().sum();
+        let center_total: usize = center_by_color.iter().sum();
+        let center_max_group: usize =
+            center_by_color.iter().copied().max().unwrap_or(0);
+        Self {
+            n_players,
+            previews,
+            boards,
+            supply,
+            table_by_color,
+            table_total,
+            center_total,
+            center_max_group,
+            non_empty_factories,
         }
     }
-    used.map(|u| (20 - u).max(0))
 }
 
 /// Extracts a fixed-size feature vector describing a mid-round or post-round
@@ -369,18 +452,22 @@ pub fn extract_features(
     game: &GameState,
     my_idx: usize,
 ) -> [f64; NUM_FEATURES] {
-    let n_players = game.players.len();
-    let previews: Vec<PlayerPreview> = game
-        .players
-        .iter()
-        .map(|p| preview_player(game, p))
-        .collect();
-    let me = &previews[my_idx];
+    let ctx = SharedEvalContext::new(game);
+    extract_features_with_ctx(game, &ctx, my_idx)
+}
+
+fn extract_features_with_ctx(
+    game: &GameState,
+    ctx: &SharedEvalContext,
+    my_idx: usize,
+) -> [f64; NUM_FEATURES] {
+    let n_players = ctx.n_players;
+    let me = &ctx.previews[my_idx];
     let my_proj = me.proj_score;
-    let my_board = summarize_grid(&me.grid);
-    let supply = public_remaining_supply(&previews);
-    let table_by_color = game.remaining_tiles_by_color();
-    let table_total: usize = table_by_color.iter().sum();
+    let my_board = &ctx.boards[my_idx];
+    let supply = &ctx.supply;
+    let table_by_color = &ctx.table_by_color;
+    let table_total = ctx.table_total;
     let is_mid_round = table_total > 0;
 
     // Opponent summaries and lead opponent identification.
@@ -391,10 +478,11 @@ pub fn extract_features(
     let mut max_opp_rows_at_4 = 0i32;
     let mut opp_color_demand = [0i32; 5];
 
-    for (i, p) in previews.iter().enumerate() {
+    for i in 0..n_players {
         if i == my_idx {
             continue;
         }
+        let p = &ctx.previews[i];
         let proj = p.proj_score;
         opp_proj_sum += proj;
         opp_count += 1;
@@ -402,12 +490,7 @@ pub fn extract_features(
             max_opp_proj = proj;
             lead_opp_idx = Some(i);
         }
-        let rows4 = p
-            .grid
-            .iter()
-            .filter(|row| row.iter().filter(|&&b| b).count() == 4)
-            .count() as i32;
-        max_opp_rows_at_4 = max_opp_rows_at_4.max(rows4);
+        max_opp_rows_at_4 = max_opp_rows_at_4.max(ctx.boards[i].rows_at_4);
         for (r, (&count, &color)) in
             p.working_count.iter().zip(&p.working_color).enumerate()
         {
@@ -566,8 +649,8 @@ pub fn extract_features(
     let mut lead_opp_dead_end_colors = 0.0;
     let mut lead_opp_completable_now_pot = 0.0;
     if let Some(lidx) = lead_opp_idx {
-        let lead = &previews[lidx];
-        let lb = summarize_grid(&lead.grid);
+        let lead = &ctx.previews[lidx];
+        let lb = &ctx.boards[lidx];
         lead_opp_bonus_threat =
             (7 * lb.cols_at_4 + 10 * lb.colors_at_4 + 2 * lb.rows_at_4) as f64;
         for r in 0..5 {
@@ -669,6 +752,44 @@ pub fn extract_features(
     features[Feature::TwoPlayerXOppTotal as usize] = two_p * max_opp_total;
     features[Feature::TwoPlayerXOppThreats as usize] =
         two_p * (lead_opp_bonus_threat + lead_opp_working_pot);
+    let (my_trash_count_now, my_poison_table_tiles, my_remaining_working_cap) =
+        if is_mid_round {
+            let raw = &game.players[my_idx];
+            let mut rem_cap = 0usize;
+            let mut playable_mask = 0u8;
+            for r in 0..5 {
+                let cnt = raw.working_count[r];
+                let limit = r + 1;
+                if cnt >= limit {
+                    continue;
+                }
+                rem_cap += limit - cnt;
+                if cnt > 0 && raw.working_color[r].is_movable() {
+                    playable_mask |= 1u8 << (raw.working_color[r] as usize);
+                } else {
+                    for cidx in 0..5 {
+                        let col = (cidx + r) % 5;
+                        if !raw.played_tiles[r][col] {
+                            playable_mask |= 1u8 << cidx;
+                        }
+                    }
+                }
+            }
+            let mut poison = 0usize;
+            for (cidx, &tcount) in table_by_color.iter().enumerate() {
+                if tcount > 0 && (playable_mask & (1u8 << cidx)) == 0 {
+                    poison += tcount;
+                }
+            }
+            (
+                raw.trashed_tiles.len() as f64,
+                poison as f64,
+                rem_cap as f64,
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+
     features[Feature::TableTilesRemaining as usize] = table_total as f64;
     features[Feature::StartTokenOnTable as usize] =
         if is_mid_round && game.is_start_token_available() {
@@ -683,6 +804,25 @@ pub fn extract_features(
     features[Feature::LeadOppCompletableNowPot as usize] =
         lead_opp_completable_now_pot;
     features[Feature::TurnDistanceNow as usize] = turn_distance_now;
+    features[Feature::CenterTilesTotal as usize] = if is_mid_round {
+        ctx.center_total as f64
+    } else {
+        0.0
+    };
+    features[Feature::CenterMaxGroup as usize] = if is_mid_round {
+        ctx.center_max_group as f64
+    } else {
+        0.0
+    };
+    features[Feature::NonEmptyFactories as usize] = if is_mid_round {
+        ctx.non_empty_factories as f64
+    } else {
+        0.0
+    };
+    features[Feature::MyTrashCountNow as usize] = my_trash_count_now;
+    features[Feature::MyPoisonTableTiles as usize] = my_poison_table_tiles;
+    features[Feature::MyRemainingWorkingCap as usize] =
+        my_remaining_working_cap;
     features
 }
 
@@ -732,15 +872,38 @@ impl Default for LinearValueModel {
     }
 }
 
+impl LinearValueModel {
+    fn eval_features(&self, features: &[f64; NUM_FEATURES]) -> f64 {
+        let dot: f64 =
+            self.weights.iter().zip(features).map(|(w, x)| w * x).sum();
+        self.bias + dot
+    }
+}
+
 impl ValueModel for LinearValueModel {
     fn evaluate(&self, game: &GameState, my_idx: usize) -> f64 {
         if game.is_finished() {
             return terminal_margin(game, my_idx);
         }
         let features = extract_features(game, my_idx);
-        let dot: f64 =
-            self.weights.iter().zip(&features).map(|(w, x)| w * x).sum();
-        self.bias + dot
+        self.eval_features(&features)
+    }
+
+    fn evaluate_all(&self, game: &GameState) -> [f64; 4] {
+        let mut out = [0.0; 4];
+        if game.is_finished() {
+            for (p, slot) in out.iter_mut().take(game.players.len()).enumerate()
+            {
+                *slot = terminal_margin(game, p);
+            }
+            return out;
+        }
+        let ctx = SharedEvalContext::new(game);
+        for (p, slot) in out.iter_mut().take(ctx.n_players).enumerate() {
+            let features = extract_features_with_ctx(game, &ctx, p);
+            *slot = self.eval_features(&features);
+        }
+        out
     }
 }
 
@@ -759,18 +922,22 @@ impl DenseLayer {
         self.biases.len()
     }
 
-    fn forward(&self, input: &[f64], relu: bool) -> Vec<f64> {
+    fn forward_into(&self, input: &[f64], out: &mut [f64], relu: bool) {
         debug_assert_eq!(input.len(), self.in_dim);
+        debug_assert_eq!(out.len(), self.out_dim());
         debug_assert_eq!(self.weights.len(), self.out_dim() * self.in_dim);
-        self.weights
+        for ((row, &bias), dst) in self
+            .weights
             .chunks_exact(self.in_dim)
             .zip(&self.biases)
-            .map(|(row, &bias)| {
-                let sum: f64 = bias
-                    + row.iter().zip(input).map(|(w, x)| w * x).sum::<f64>();
-                if relu { sum.max(0.0) } else { sum }
-            })
-            .collect()
+            .zip(out.iter_mut())
+        {
+            let mut sum = bias;
+            for (&w, &x) in row.iter().zip(input) {
+                sum += w * x;
+            }
+            *dst = if relu { sum.max(0.0) } else { sum };
+        }
     }
 }
 
@@ -811,17 +978,78 @@ impl MlpValueModel {
     }
 }
 
+impl MlpValueModel {
+    fn eval_features(&self, features: &[f64; NUM_FEATURES]) -> f64 {
+        const STACK_CAP: usize = 128;
+        let max_dim = self
+            .layers
+            .iter()
+            .map(|l| l.out_dim())
+            .max()
+            .unwrap_or(1)
+            .max(NUM_FEATURES);
+        let last = self.layers.len() - 1;
+        if max_dim <= STACK_CAP {
+            let mut buf_a = [0.0; STACK_CAP];
+            let mut buf_b = [0.0; STACK_CAP];
+            buf_a[..NUM_FEATURES].copy_from_slice(features);
+            let mut cur_len = NUM_FEATURES;
+            let mut use_a = true;
+            for (idx, layer) in self.layers.iter().enumerate() {
+                let out_dim = layer.out_dim();
+                if use_a {
+                    layer.forward_into(
+                        &buf_a[..cur_len],
+                        &mut buf_b[..out_dim],
+                        idx < last,
+                    );
+                } else {
+                    layer.forward_into(
+                        &buf_b[..cur_len],
+                        &mut buf_a[..out_dim],
+                        idx < last,
+                    );
+                }
+                cur_len = out_dim;
+                use_a = !use_a;
+            }
+            if use_a { buf_a[0] } else { buf_b[0] }
+        } else {
+            let mut cur = features.to_vec();
+            for (idx, layer) in self.layers.iter().enumerate() {
+                let mut next = vec![0.0; layer.out_dim()];
+                layer.forward_into(&cur, &mut next, idx < last);
+                cur = next;
+            }
+            cur[0]
+        }
+    }
+}
+
 impl ValueModel for MlpValueModel {
     fn evaluate(&self, game: &GameState, my_idx: usize) -> f64 {
         if game.is_finished() {
             return terminal_margin(game, my_idx);
         }
-        let mut activations = extract_features(game, my_idx).to_vec();
-        let last = self.layers.len() - 1;
-        for (idx, layer) in self.layers.iter().enumerate() {
-            activations = layer.forward(&activations, idx < last);
+        let features = extract_features(game, my_idx);
+        self.eval_features(&features)
+    }
+
+    fn evaluate_all(&self, game: &GameState) -> [f64; 4] {
+        let mut out = [0.0; 4];
+        if game.is_finished() {
+            for (p, slot) in out.iter_mut().take(game.players.len()).enumerate()
+            {
+                *slot = terminal_margin(game, p);
+            }
+            return out;
         }
-        activations[0]
+        let ctx = SharedEvalContext::new(game);
+        for (p, slot) in out.iter_mut().take(ctx.n_players).enumerate() {
+            let features = extract_features_with_ctx(game, &ctx, p);
+            *slot = self.eval_features(&features);
+        }
+        out
     }
 }
 
@@ -973,15 +1201,71 @@ mod tests {
         assert_eq!(f_mid[Feature::ProjectedScore as usize], 2.0);
         assert_eq!(f_mid[Feature::TableTilesRemaining as usize], 20.0);
         assert_eq!(f_mid[Feature::StartTokenOnTable as usize], 1.0);
+        assert_eq!(f_mid[Feature::NonEmptyFactories as usize], 5.0);
+        assert_eq!(f_mid[Feature::CenterTilesTotal as usize], 0.0);
+        assert_eq!(f_mid[Feature::CenterMaxGroup as usize], 0.0);
+        assert_eq!(f_mid[Feature::MyTrashCountNow as usize], 1.0);
+        // Rows 0 and 1 are completed, leaving rows 2 (3) + 3 (4) + 4 (5) = 12 open slots.
+        assert_eq!(f_mid[Feature::MyRemainingWorkingCap as usize], 12.0);
+        assert_eq!(f_mid[Feature::MyPoisonTableTiles as usize], 0.0);
         let expected_turn = if gs.curr_player_idx == 0 { 1.0 } else { 0.0 };
         assert_eq!(f_mid[Feature::TurnDistanceNow as usize], expected_turn);
+
+        // Take a factory move so tiles enter the center and check center features.
+        let mv = gs.valid_moves()[0];
+        gs.take_turn(&mv).unwrap();
+        let f_after = extract_features(&gs, 0);
+        assert_eq!(f_after[Feature::NonEmptyFactories as usize], 4.0);
+        assert!(
+            f_after[Feature::CenterMaxGroup as usize]
+                <= f_after[Feature::CenterTilesTotal as usize]
+        );
 
         // Post-round (after emptying table), all mid-round features must be 0.
         let gs_post = GameState::new(&["A", "B"], &mut rng).unwrap();
         let f_post = extract_features(&gs_post, 0);
-        assert_eq!(f_post[Feature::TableTilesRemaining as usize], 0.0);
-        assert_eq!(f_post[Feature::StartTokenOnTable as usize], 0.0);
-        assert_eq!(f_post[Feature::MyCompletableNowCnt as usize], 0.0);
-        assert_eq!(f_post[Feature::TurnDistanceNow as usize], 0.0);
+        for idx in Feature::TableTilesRemaining as usize..NUM_FEATURES {
+            assert_eq!(
+                f_post[idx], 0.0,
+                "feature {} not zero post-round",
+                FEATURE_NAMES[idx]
+            );
+        }
+    }
+
+    #[test]
+    fn evaluate_all_matches_evaluate_for_linear_and_mlp() {
+        let mut rng = ChaCha8Rng::from_seed([29; 32]);
+        let mut gs = GameState::new(&["A", "B", "C", "D"], &mut rng).unwrap();
+        gs.start_round();
+        for _ in 0..5 {
+            let mv = gs.valid_moves()[0];
+            if gs.take_turn(&mv).unwrap() {
+                break;
+            }
+        }
+        let lin = LinearValueModel::default();
+        let lin_all = lin.evaluate_all(&gs);
+        for (p, &v) in lin_all.iter().enumerate() {
+            assert!((v - lin.evaluate(&gs, p)).abs() < 1e-12);
+        }
+
+        let hidden = DenseLayer {
+            in_dim: NUM_FEATURES,
+            weights: (0..8 * NUM_FEATURES)
+                .map(|i| ((i % 7) as f64 - 3.0) * 0.1)
+                .collect(),
+            biases: vec![0.1, -0.2, 0.3, 0.0, -0.1, 0.2, 0.4, -0.5],
+        };
+        let out = DenseLayer {
+            in_dim: 8,
+            weights: vec![0.5, -0.3, 0.7, 0.2, -0.4, 0.6, -0.1, 0.8],
+            biases: vec![-0.25],
+        };
+        let mlp = MlpValueModel::new(vec![hidden, out]).unwrap();
+        let mlp_all = mlp.evaluate_all(&gs);
+        for (p, &v) in mlp_all.iter().enumerate() {
+            assert!((v - mlp.evaluate(&gs, p)).abs() < 1e-12);
+        }
     }
 }

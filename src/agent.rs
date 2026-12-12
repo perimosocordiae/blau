@@ -547,13 +547,21 @@ impl AdversarialSearchAgent {
         top.into_iter().map(|(m, _)| m).collect()
     }
 
-    /// Rank all unique legal moves directly with 1-ply `ValueModel` evaluation
-    /// (zero `GreedyAgent` pruning) and return the top `limit` descending.
-    fn value_ordered_moves(&self, game: &GameState, limit: usize) -> Vec<Move> {
+    /// Rank legal moves with 1-ply `ValueModel` evaluation and return the top
+    /// `limit` descending. When `prefilter_limit` is `Some(k)`, first narrows
+    /// candidates via cheap heuristic + tactical moves before `ValueModel`
+    /// reranking; when `None`, scores every unique legal move directly.
+    fn value_ordered_moves(
+        &self,
+        game: &GameState,
+        limit: usize,
+        prefilter_limit: Option<usize>,
+    ) -> Vec<Move> {
         let curr = game.curr_player_idx;
         let is_2p = game.players.len() == 2;
-        let mut scored: Vec<(Move, f64)> = Vec::with_capacity(48);
-        game.for_each_unique_valid_move_with_count(|m, _| {
+        let mut scored: Vec<(Move, f64)> =
+            Vec::with_capacity(prefilter_limit.unwrap_or(48));
+        let mut score_one = |m: Move| {
             let mut ng = game.clone();
             if ng.take_turn(&m).unwrap() {
                 ng.finish_round().unwrap();
@@ -564,7 +572,15 @@ impl AdversarialSearchAgent {
                 self.value_model.evaluate(&ng, curr)
             };
             scored.push((m, val));
-        });
+        };
+        if let Some(k) = prefilter_limit {
+            for m in self.ordered_candidate_moves(game, k, self.tactical_moves)
+            {
+                score_one(m);
+            }
+        } else {
+            game.for_each_unique_valid_move_with_count(|m, _| score_one(m));
+        }
         if scored.is_empty() {
             panic!("No moves to choose from! GameState: {:?}", game);
         }
@@ -575,7 +591,8 @@ impl AdversarialSearchAgent {
 
     fn interior_moves(&self, game: &GameState) -> Vec<Move> {
         if self.value_order_interior {
-            self.value_ordered_moves(game, self.num_branches)
+            let prefilter = (self.num_branches * 2 + 2).max(10);
+            self.value_ordered_moves(game, self.num_branches, Some(prefilter))
         } else {
             self.ordered_candidate_moves(game, self.num_branches, false)
         }
@@ -592,9 +609,8 @@ impl AdversarialSearchAgent {
     }
 
     fn eval_two_player(&self, game: &GameState, perspective: usize) -> f64 {
-        let opp = 1 - perspective;
-        0.5 * (self.value_model.evaluate(game, perspective)
-            - self.value_model.evaluate(game, opp))
+        let vals = self.value_model.evaluate_all(game);
+        0.5 * (vals[perspective] - vals[1 - perspective])
     }
 
     fn negamax(
@@ -675,29 +691,23 @@ impl AdversarialSearchAgent {
         best
     }
 
-    fn maxn(&self, game: &GameState, plies: usize) -> Vec<f64> {
+    fn maxn(&self, game: &GameState, plies: usize) -> [f64; 4] {
         let curr = game.curr_player_idx;
         if plies == 0 {
             if self.direct_eval {
-                return (0..game.players.len())
-                    .map(|p| self.value_model.evaluate(game, p))
-                    .collect();
+                return self.value_model.evaluate_all(game);
             }
             let mut ng = game.clone();
             self.finish_via_rollout(&mut ng);
-            return (0..ng.players.len())
-                .map(|p| self.value_model.evaluate(&ng, p))
-                .collect();
+            return self.value_model.evaluate_all(&ng);
         }
         let moves = self.interior_moves(game);
-        let mut best_vec: Option<Vec<f64>> = None;
+        let mut best_vec: Option<[f64; 4]> = None;
         for m in moves {
             let mut ng = game.clone();
             let vals = if ng.take_turn(&m).unwrap() {
                 ng.finish_round().unwrap();
-                (0..ng.players.len())
-                    .map(|p| self.value_model.evaluate(&ng, p))
-                    .collect()
+                self.value_model.evaluate_all(&ng)
             } else {
                 self.maxn(&ng, plies - 1)
             };
@@ -713,7 +723,7 @@ impl Agent for AdversarialSearchAgent {
     fn choose_action(&self, game: &GameState) -> Move {
         let curr = game.curr_player_idx;
         let moves = if self.direct_eval {
-            self.value_ordered_moves(game, self.root_branches)
+            self.value_ordered_moves(game, self.root_branches, None)
         } else {
             self.ordered_candidate_moves(
                 game,

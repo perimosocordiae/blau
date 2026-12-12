@@ -231,13 +231,23 @@ impl GameState {
     }
 
     pub fn remaining_tiles_by_color(&self) -> [usize; 5] {
-        let mut counts = self.center.counts.map(usize::from);
+        self.table_summary().0
+    }
+
+    /// Returns `(total_by_color, center_by_color, non_empty_factories)` in one pass.
+    pub fn table_summary(&self) -> ([usize; 5], [usize; 5], usize) {
+        let center = self.center.counts.map(usize::from);
+        let mut counts = center;
+        let mut non_empty = 0usize;
         for factory in &self.factories {
-            for (total, &n) in counts.iter_mut().zip(&factory.0) {
-                *total += usize::from(n);
+            if !factory.is_empty() {
+                non_empty += 1;
+                for (total, &n) in counts.iter_mut().zip(&factory.0) {
+                    *total += usize::from(n);
+                }
             }
         }
-        counts
+        (counts, center, non_empty)
     }
 
     fn draw_tile(&mut self) -> Option<Color> {
