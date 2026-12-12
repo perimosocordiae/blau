@@ -138,19 +138,39 @@ impl BlauAgent {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (spec_json, num_branches = 6, max_depth = 1, search_plies = None))]
+    #[pyo3(signature = (
+        spec_json,
+        num_branches = 6,
+        max_depth = 1,
+        search_plies = None,
+        root_branches = None,
+        two_player_plies = None,
+        tactical_moves = false,
+    ))]
     fn from_model_json(
         spec_json: &str,
         num_branches: usize,
         max_depth: usize,
         search_plies: Option<usize>,
+        root_branches: Option<usize>,
+        two_player_plies: Option<usize>,
+        tactical_moves: bool,
     ) -> PyResult<Self> {
         let spec: ValueModelSpec = serde_json::from_str(spec_json)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let model = spec.build().map_err(PyValueError::new_err)?;
         let ga: Arc<dyn Agent + Send + Sync> = if let Some(plies) = search_plies
         {
-            Arc::new(AdversarialSearchAgent::new(num_branches, plies, model))
+            let mut agent =
+                AdversarialSearchAgent::new(num_branches, plies, model)
+                    .with_tactical_moves(tactical_moves);
+            if let Some(rb) = root_branches {
+                agent = agent.with_root_branches(rb);
+            }
+            if let Some(tp) = two_player_plies {
+                agent = agent.with_two_player_plies(tp);
+            }
+            Arc::new(agent)
         } else {
             Arc::new(RoundPlanningAgent::with_value_model(
                 num_branches,

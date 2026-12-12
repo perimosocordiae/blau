@@ -1,8 +1,9 @@
-use crate::game_state::GameState;
+use crate::game_state::{GameState, TwoPlayerRoundKey};
 use crate::player_move::Move;
 use crate::player_state::played_column;
 use crate::value_model::{LinearValueModel, ScoreValueModel, ValueModel};
 use rand::seq::IndexedRandom;
+use std::collections::HashMap;
 
 pub fn create_agent(difficulty: usize) -> Box<dyn Agent + Send + Sync> {
     match difficulty {
@@ -375,17 +376,36 @@ fn total_penalty(num_trashed: usize) -> i32 {
     CUM_PENALTIES[num_trashed.min(7)]
 }
 
+#[derive(Clone, Copy)]
+enum Bound {
+    Exact,
+    Lower,
+    Upper,
+}
+
+#[derive(Clone, Copy)]
+struct TTEntry {
+    plies: usize,
+    value: f64,
+    bound: Bound,
+}
+
 /// Adversarial within-round search agent using a [`ValueModel`] at round end.
 ///
-/// - In 2-player games, runs exact Negamax with Alpha-Beta pruning over the
-///   symmetrized value `0.5 * (V(me) - V(opp))`.
+/// - In 2-player games, runs exact Negamax with Alpha-Beta pruning and a
+///   within-round transposition table over `0.5 * (V(me) - V(opp))`.
 /// - In 3+ player games, runs Max^n search where every player maximizes their
 ///   own `ValueModel` value.
-/// - Beyond `max_plies` plies (when a round has not ended yet), finishes the
+/// - Supports a wider `root_branches` beam (with optional tactical start-token
+///   and opponent-blocking candidates) and deeper `two_player_plies` for 2p.
+/// - Beyond the ply horizon (when a round has not ended yet), finishes the
 ///   round via a fast `GreedyAgent` rollout.
 pub struct AdversarialSearchAgent {
     num_branches: usize,
+    root_branches: usize,
     max_plies: usize,
+    two_player_plies: usize,
+    tactical_moves: bool,
     greedy: GreedyAgent,
     value_model: Box<dyn ValueModel>,
 }
@@ -398,19 +418,70 @@ impl AdversarialSearchAgent {
     ) -> Self {
         Self {
             num_branches,
+            root_branches: num_branches,
             max_plies,
+            two_player_plies: max_plies,
+            tactical_moves: false,
             greedy: GreedyAgent::new(),
             value_model: Box::new(value_model),
         }
     }
 
-    fn ordered_candidate_moves(&self, game: &GameState) -> Vec<Move> {
+    pub fn with_root_branches(mut self, root_branches: usize) -> Self {
+        self.root_branches = root_branches;
+        self
+    }
+
+    pub fn with_two_player_plies(mut self, two_player_plies: usize) -> Self {
+        self.two_player_plies = two_player_plies;
+        self
+    }
+
+    pub fn with_tactical_moves(mut self, tactical_moves: bool) -> Self {
+        self.tactical_moves = tactical_moves;
+        self
+    }
+
+    fn opponent_urgent_colors(game: &GameState, my_idx: usize) -> u8 {
+        let mut mask = 0u8;
+        for (i, p) in game.players.iter().enumerate() {
+            if i == my_idx {
+                continue;
+            }
+            for r in 0..5 {
+                let cnt = p.working_count[r];
+                let col = p.working_color[r];
+                if cnt > 0 && col.is_movable() {
+                    let rem = (r + 1).saturating_sub(cnt);
+                    if rem <= 2 {
+                        mask |= 1u8 << (col as usize);
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    fn ordered_candidate_moves(
+        &self,
+        game: &GameState,
+        limit: usize,
+        include_tactical: bool,
+    ) -> Vec<Move> {
         let ctx = TurnContext::new(game);
-        let mut top: Vec<(Move, (i32, i32))> =
-            Vec::with_capacity(self.num_branches);
+        let mut top: Vec<(Move, (i32, i32))> = Vec::with_capacity(limit + 2);
+        let want_center = include_tactical && game.is_start_token_available();
+        let urgent_mask = if include_tactical {
+            Self::opponent_urgent_colors(game, game.curr_player_idx)
+        } else {
+            0
+        };
+        let mut best_center: Option<(Move, (i32, i32))> = None;
+        let mut best_block: Option<(Move, (i32, i32))> = None;
+
         game.for_each_unique_valid_move_with_count(|m, num_tiles| {
             let score = self.greedy.score_move(game, &ctx, &m, num_tiles);
-            if top.len() < self.num_branches {
+            if top.len() < limit {
                 top.push((m, score));
             } else if let Some((min_idx, &(_, min_score))) =
                 top.iter().enumerate().min_by_key(|(_, (_, s))| *s)
@@ -418,9 +489,37 @@ impl AdversarialSearchAgent {
             {
                 top[min_idx] = (m, score);
             }
+            if want_center
+                && m.is_from_center()
+                && best_center.is_none_or(|(_, s)| score > s)
+            {
+                best_center = Some((m, score));
+            }
+            if urgent_mask & (1u8 << (m.color as usize)) != 0
+                && best_block.is_none_or(|(_, s)| score > s)
+            {
+                best_block = Some((m, score));
+            }
         });
         if top.is_empty() {
             panic!("No moves to choose from! GameState: {:?}", game);
+        }
+        let already_in = |top: &[(Move, (i32, i32))], cand: Move| {
+            top.iter().any(|(m, _)| {
+                m.factory_idx == cand.factory_idx
+                    && m.color == cand.color
+                    && m.working_row == cand.working_row
+            })
+        };
+        if let Some((cm, cs)) = best_center
+            && !already_in(&top, cm)
+        {
+            top.push((cm, cs));
+        }
+        if let Some((bm, bs)) = best_block
+            && !already_in(&top, bm)
+        {
+            top.push((bm, bs));
         }
         // Order descending so best moves are searched first for alpha-beta pruning.
         top.sort_by_key(|a| std::cmp::Reverse(a.1));
@@ -448,7 +547,8 @@ impl AdversarialSearchAgent {
         game: &GameState,
         plies: usize,
         mut alpha: f64,
-        beta: f64,
+        mut beta: f64,
+        tt: &mut HashMap<TwoPlayerRoundKey, TTEntry>,
     ) -> f64 {
         let curr = game.curr_player_idx;
         if plies == 0 {
@@ -456,7 +556,23 @@ impl AdversarialSearchAgent {
             self.finish_via_rollout(&mut ng);
             return self.eval_two_player(&ng, curr);
         }
-        let moves = self.ordered_candidate_moves(game);
+        let alpha_orig = alpha;
+        let key = game.two_player_round_key();
+        if let Some(&entry) = tt.get(&key)
+            && entry.plies >= plies
+        {
+            match entry.bound {
+                Bound::Exact => return entry.value,
+                Bound::Lower => alpha = alpha.max(entry.value),
+                Bound::Upper => beta = beta.min(entry.value),
+            }
+            if alpha >= beta {
+                return entry.value;
+            }
+        }
+
+        let moves =
+            self.ordered_candidate_moves(game, self.num_branches, false);
         let mut best = f64::NEG_INFINITY;
         for m in moves {
             let mut ng = game.clone();
@@ -464,7 +580,7 @@ impl AdversarialSearchAgent {
                 ng.finish_round().unwrap();
                 self.eval_two_player(&ng, curr)
             } else {
-                -self.negamax(&ng, plies - 1, -beta, -alpha)
+                -self.negamax(&ng, plies - 1, -beta, -alpha, tt)
             };
             if val > best {
                 best = val;
@@ -476,6 +592,29 @@ impl AdversarialSearchAgent {
                 break;
             }
         }
+
+        let bound = if best <= alpha_orig {
+            Bound::Upper
+        } else if best >= beta {
+            Bound::Lower
+        } else {
+            Bound::Exact
+        };
+        tt.entry(key)
+            .and_modify(|e| {
+                if plies >= e.plies {
+                    *e = TTEntry {
+                        plies,
+                        value: best,
+                        bound,
+                    };
+                }
+            })
+            .or_insert(TTEntry {
+                plies,
+                value: best,
+                bound,
+            });
         best
     }
 
@@ -488,7 +627,8 @@ impl AdversarialSearchAgent {
                 .map(|p| self.value_model.evaluate(&ng, p))
                 .collect();
         }
-        let moves = self.ordered_candidate_moves(game);
+        let moves =
+            self.ordered_candidate_moves(game, self.num_branches, false);
         let mut best_vec: Option<Vec<f64>> = None;
         for m in moves {
             let mut ng = game.clone();
@@ -511,10 +651,16 @@ impl AdversarialSearchAgent {
 impl Agent for AdversarialSearchAgent {
     fn choose_action(&self, game: &GameState) -> Move {
         let curr = game.curr_player_idx;
-        let moves = self.ordered_candidate_moves(game);
+        let moves = self.ordered_candidate_moves(
+            game,
+            self.root_branches,
+            self.tactical_moves,
+        );
         if game.players.len() == 2 {
+            let mut tt = HashMap::new();
             let mut best_move = moves[0];
             let mut alpha = f64::NEG_INFINITY;
+            let plies = self.two_player_plies.saturating_sub(1);
             for m in moves {
                 let mut ng = game.clone();
                 let val = if ng.take_turn(&m).unwrap() {
@@ -523,9 +669,10 @@ impl Agent for AdversarialSearchAgent {
                 } else {
                     -self.negamax(
                         &ng,
-                        self.max_plies.saturating_sub(1),
+                        plies,
                         f64::NEG_INFINITY,
                         -alpha,
+                        &mut tt,
                     )
                 };
                 if val > alpha {
@@ -537,13 +684,14 @@ impl Agent for AdversarialSearchAgent {
         } else {
             let mut best_move = moves[0];
             let mut best_val = f64::NEG_INFINITY;
+            let plies = self.max_plies.saturating_sub(1);
             for m in moves {
                 let mut ng = game.clone();
                 let val = if ng.take_turn(&m).unwrap() {
                     ng.finish_round().unwrap();
                     self.value_model.evaluate(&ng, curr)
                 } else {
-                    let vals = self.maxn(&ng, self.max_plies.saturating_sub(1));
+                    let vals = self.maxn(&ng, plies);
                     vals[curr]
                 };
                 if val > best_val {
@@ -564,10 +712,12 @@ fn alpha_beta_matches_unpruned_minimax() {
     let mut rng = ChaCha8Rng::from_seed([99; 32]);
     let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
     gs.start_round();
-    let agent = AdversarialSearchAgent::new(4, 3, LinearValueModel::default());
+    let agent = AdversarialSearchAgent::new(4, 4, LinearValueModel::default());
 
-    let ab_val = agent.negamax(&gs, 3, f64::NEG_INFINITY, f64::INFINITY);
-    // Unpruned reference minimax (passing wide bounds at every ply).
+    let mut tt = HashMap::new();
+    let ab_val =
+        agent.negamax(&gs, 4, f64::NEG_INFINITY, f64::INFINITY, &mut tt);
+    // Unpruned reference minimax (no pruning, no TT).
     fn unpruned(
         a: &AdversarialSearchAgent,
         g: &GameState,
@@ -579,7 +729,7 @@ fn alpha_beta_matches_unpruned_minimax() {
             a.finish_via_rollout(&mut ng);
             return a.eval_two_player(&ng, curr);
         }
-        a.ordered_candidate_moves(g)
+        a.ordered_candidate_moves(g, a.num_branches, false)
             .into_iter()
             .map(|m| {
                 let mut ng = g.clone();
@@ -593,7 +743,7 @@ fn alpha_beta_matches_unpruned_minimax() {
             .max_by(f64::total_cmp)
             .unwrap()
     }
-    let ref_val = unpruned(&agent, &gs, 3);
+    let ref_val = unpruned(&agent, &gs, 4);
     assert!((ab_val - ref_val).abs() < 1e-12, "{ab_val} vs {ref_val}");
 }
 

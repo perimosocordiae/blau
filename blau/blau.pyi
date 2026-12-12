@@ -35,6 +35,9 @@ class BlauAgent:
         num_branches: int = 6,
         max_depth: int = 1,
         search_plies: int | None = None,
+        root_branches: int | None = None,
+        two_player_plies: int | None = None,
+        tactical_moves: bool = False,
     ) -> "BlauAgent": ...
     def choose_action(self, game: BlauState) -> BlauMove: ...
 

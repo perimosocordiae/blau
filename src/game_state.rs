@@ -440,6 +440,50 @@ impl GameState {
         self.for_each_valid_move_with_count(|m, _| result.push(m));
         result
     }
+
+    /// Compact canonical key for a 2-player within-round state (ignoring
+    /// factory permutation order) for transposition-table lookups.
+    pub(crate) fn two_player_round_key(&self) -> TwoPlayerRoundKey {
+        debug_assert_eq!(self.players.len(), 2);
+        let mut facs = [[0u8; 5]; 5];
+        for (dst, f) in facs.iter_mut().zip(&self.factories) {
+            *dst = f.0;
+        }
+        facs.sort_unstable();
+        let mut p_work_cnt = [[0u8; 5]; 2];
+        let mut p_work_col = [[0u8; 5]; 2];
+        let mut p_trashed = [0u8; 2];
+        for i in 0..2 {
+            let p = &self.players[i];
+            for r in 0..5 {
+                p_work_cnt[i][r] = p.working_count[r] as u8;
+                p_work_col[i][r] = p.working_color[r] as u8;
+            }
+            p_trashed[i] = p.trashed_tiles.len().min(7) as u8;
+        }
+        TwoPlayerRoundKey {
+            factories: facs,
+            center_counts: self.center.counts,
+            center_has_start: self.center.has_start,
+            start_player_idx: self.start_player_idx as u8,
+            curr_player_idx: self.curr_player_idx as u8,
+            p_work_cnt,
+            p_work_col,
+            p_trashed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TwoPlayerRoundKey {
+    factories: [[u8; 5]; 5],
+    center_counts: [u8; 5],
+    center_has_start: bool,
+    start_player_idx: u8,
+    curr_player_idx: u8,
+    p_work_cnt: [[u8; 5]; 2],
+    p_work_col: [[u8; 5]; 2],
+    p_trashed: [u8; 2],
 }
 
 #[test]
