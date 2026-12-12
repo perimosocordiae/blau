@@ -541,7 +541,12 @@ def run_arena(args) -> None:
     print(f"Arena stopped cleanly at generation {gen}. State saved in {state_dir}.")
 
 
-def plot_history(state_dir: Path, out_path: Path | None, show: bool) -> None:
+def plot_history(
+    state_dir: Path,
+    out_path: Path | None,
+    show: bool,
+    smooth: int | None = None,
+) -> None:
     import matplotlib
 
     if not show:
@@ -560,36 +565,56 @@ def plot_history(state_dir: Path, out_path: Path | None, show: bool) -> None:
     if not records:
         raise ValueError("history.jsonl is empty")
 
-    gens = [r["gen"] for r in records]
+    gens = np.asarray([r["gen"] for r in records])
     contender_ids = list(records[-1]["train_metrics"].keys())
     anchor_ids = [
         k for k in records[-1]["ratings"].keys() if k.startswith("anchor_")
     ]
 
-    fig, (ax_elo, ax_rmse) = plt.subplots(ncols=2, figsize=(14, 5))
+    window = (
+        smooth
+        if smooth is not None
+        else max(1, min(100, len(records) // 25))
+    )
+
+    def rolling_mean(vals: list[float]) -> np.ndarray:
+        arr = np.asarray(vals, dtype=np.float64)
+        if window <= 1 or len(arr) < window:
+            return arr
+        kernel = np.ones(window, dtype=np.float64) / window
+        # Pad left edge so curves start at gen 1 without edge drop.
+        padded = np.pad(arr, (window - 1, 0), mode="edge")
+        return np.convolve(padded, kernel, mode="valid")
+
+    fig, (ax_elo, ax_rmse) = plt.subplots(ncols=2, figsize=(15, 5.5))
 
     for cid in contender_ids:
         ys = [r["ratings"].get(cid, np.nan) for r in records]
-        ax_elo.plot(gens, ys, label=cid, linewidth=2.0)
+        ax_elo.plot(gens, rolling_mean(ys), label=cid, linewidth=2.0)
 
     for aid in sorted(anchor_ids):
         ys = [r["ratings"].get(aid, np.nan) for r in records]
-        ax_elo.plot(gens, ys, label=aid, linestyle="--", alpha=0.75)
+        ax_elo.plot(
+            gens, rolling_mean(ys), label=aid, linestyle="--", alpha=0.8
+        )
 
-    ax_elo.set_title("Arena Elo Progress (anchor_l2 pinned at 1500)")
+    smooth_label = f", {window}-gen rolling mean" if window > 1 else ""
+    ax_elo.set_title(
+        f"Arena Elo Progress (anchor_l2 = 1500{smooth_label})"
+    )
     ax_elo.set_xlabel("Generation")
     ax_elo.set_ylabel("Elo Rating")
     ax_elo.grid(True, alpha=0.3)
-    ax_elo.legend(fontsize=8)
+    ax_elo.legend(fontsize=8, loc="lower right")
 
     for cid in contender_ids:
         ys = [
             r["train_metrics"].get(cid, {}).get("val_rmse", np.nan)
             for r in records
         ]
-        ax_rmse.plot(gens, ys, label=cid, linewidth=1.8)
+        ax_rmse.plot(gens, rolling_mean(ys), label=cid, linewidth=1.8)
 
-    ax_rmse.set_title("Validation Margin RMSE")
+    ax_rmse.set_title(f"Validation Margin RMSE ({window}-gen rolling mean)" if window > 1 else "Validation Margin RMSE")
     ax_rmse.set_xlabel("Generation")
     ax_rmse.set_ylabel("Val RMSE (score margin)")
     ax_rmse.grid(True, alpha=0.3)
@@ -641,13 +666,19 @@ def main() -> None:
     p_plot.add_argument("--state_dir", type=Path, required=True)
     p_plot.add_argument("--out", type=Path, default=None)
     p_plot.add_argument("--show", action="store_true")
+    p_plot.add_argument(
+        "--smooth",
+        type=int,
+        default=None,
+        help="Rolling mean window in generations (default: auto)",
+    )
 
     args = ap.parse_args()
     if args.cmd == "run":
         run_arena(args)
     else:
         out = args.out or (args.state_dir / "elo_progress.png")
-        plot_history(args.state_dir, out, show=args.show)
+        plot_history(args.state_dir, out, show=args.show, smooth=args.smooth)
 
 
 if __name__ == "__main__":
