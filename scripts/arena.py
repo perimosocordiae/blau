@@ -41,7 +41,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
-from blau import BlauAgent, play_matchups
+from blau import FEATURE_NAMES, BlauAgent, play_matchups
 from self_play import update_elos
 from train_value_model import (
     PLAYER_COUNTS,
@@ -129,13 +129,75 @@ def default_contenders() -> list[ContenderConfig]:
     ]
 
 
-def build_anchors() -> dict[str, BlauAgent]:
-    return {
+V1_FEATURE_MAPPING: list[str] = [
+    "projected_score",
+    "score_margin",
+    "is_start_player",
+    "col_progress",
+    "color_progress",
+    "my_row_progress",
+    "center_weight",
+    "working_fill_ratio",
+    "open_working_rows",
+    "round_number",
+    "num_players",
+]
+
+
+def adapt_spec_to_current_features(spec_json: str) -> str:
+    """Zero-pad a v1 (11-feature) Linear/MLP checkpoint into current FEATURE_NAMES."""
+    spec = json.loads(spec_json)
+    target_dim = len(FEATURE_NAMES)
+    name_to_idx = {name: i for i, name in enumerate(FEATURE_NAMES)}
+    col_map = [name_to_idx[name] for name in V1_FEATURE_MAPPING]
+
+    if spec.get("type") == "linear":
+        old_w = spec["weights"]
+        if len(old_w) == target_dim:
+            return spec_json
+        if len(old_w) != len(col_map):
+            raise ValueError(f"Unsupported linear feature count: {len(old_w)}")
+        new_w = [0.0] * target_dim
+        for old_i, new_i in enumerate(col_map):
+            new_w[new_i] = old_w[old_i]
+        spec["weights"] = new_w
+        return json.dumps(spec)
+
+    if spec.get("type") == "mlp":
+        layer0 = spec["layers"][0]
+        old_in = int(layer0["in_dim"])
+        if old_in == target_dim:
+            return spec_json
+        if old_in != len(col_map):
+            raise ValueError(f"Unsupported MLP input dim: {old_in}")
+        out_dim = len(layer0["biases"])
+        old_w = np.asarray(layer0["weights"], dtype=np.float64).reshape(
+            (out_dim, old_in)
+        )
+        new_w = np.zeros((out_dim, target_dim), dtype=np.float64)
+        for old_i, new_i in enumerate(col_map):
+            new_w[:, new_i] = old_w[:, old_i]
+        layer0["in_dim"] = target_dim
+        layer0["weights"] = new_w.ravel().tolist()
+        return json.dumps(spec)
+
+    return spec_json
+
+
+def build_anchors(
+    num_branches: int = 6, max_depth: int = 1
+) -> dict[str, BlauAgent]:
+    anchors = {
         "anchor_l0": BlauAgent(0),
         "anchor_l1": BlauAgent(1),
         "anchor_l2": BlauAgent(2),
         "anchor_l3": BlauAgent(3),
     }
+    winner_path = Path(__file__).resolve().parent.parent / "models" / "arena_winner.json"
+    if winner_path.exists():
+        adapted = adapt_spec_to_current_features(winner_path.read_text())
+        anchors["anchor_exp1"] = make_agent(adapted, num_branches, max_depth)
+    return anchors
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -281,7 +343,7 @@ def run_arena(args) -> None:
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
-    anchors = build_anchors()
+    anchors = build_anchors(args.num_branches, args.max_depth)
     anchor_ids = list(anchors.keys())
 
     if state_file.exists():
@@ -356,9 +418,18 @@ def run_arena(args) -> None:
     if replay_x is None:
         t_seed = time.perf_counter()
         seed_matchups = []
+        base_weights = {
+            "anchor_l0": 0.05,
+            "anchor_l1": 0.10,
+            "anchor_l2": 0.25,
+            "anchor_l3": 0.30,
+            "anchor_exp1": 0.30,
+        }
+        probs = np.array([base_weights.get(aid, 0.1) for aid in anchor_ids])
+        probs /= probs.sum()
         for i in range(args.seed_games):
             n = PLAYER_COUNTS[i % len(PLAYER_COUNTS)]
-            picks = rng.choice(anchor_ids, size=n, p=[0.1, 0.15, 0.35, 0.40])
+            picks = rng.choice(anchor_ids, size=n, p=probs)
             seed_matchups.append([anchors[str(aid)] for aid in picks])
         _, _, feats, targets = play_matchups(
             seed_matchups, collect_features=True, num_threads=args.num_threads
