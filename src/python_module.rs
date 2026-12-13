@@ -628,6 +628,7 @@ struct AzTurnRec {
     curr_player: usize,
     rdelta_rot: [f32; 4],
     root_win_probs: Option<[f32; 4]>,
+    root_margins: Option<[f32; 4]>,
 }
 
 fn winner_shares(gs: &game_state::GameState) -> [f32; 4] {
@@ -678,7 +679,11 @@ fn push_az_game_records(
             } else {
                 wins_abs[p]
             };
-            margin_rot[slot] = margins_abs[p];
+            margin_rot[slot] = if let Some(rm) = rec.root_margins {
+                0.65 * margins_abs[p] + 0.35 * rm[slot]
+            } else {
+                margins_abs[p]
+            };
             bonus_rot[slot] = bonuses_abs[p];
         }
         out.num_players.push(n as u8);
@@ -805,6 +810,7 @@ fn collect_imitation_data(
                                         curr_player: curr,
                                         rdelta_rot: [0.0; 4],
                                         root_win_probs: None,
+                                        root_margins: None,
                                     });
                                     if gs.take_turn(&mv)? {
                                         break;
@@ -884,8 +890,10 @@ fn play_alphazero_selfplay(
             .with_c_puct(c_puct)
             .with_gumbel_max_actions(gumbel_max_actions),
     );
+    // [2, 2, 3, 4] balances total training turns (~37% 2p / 27% 3p / 37% 4p)
+    // since 2p games have ~half as many turns as 4p games.
     let player_counts: Vec<usize> =
-        (0..num_games).map(|i| [2, 3, 4][i % 3]).collect();
+        (0..num_games).map(|i| [2, 2, 3, 4][i % 4]).collect();
     let threads = num_threads
         .unwrap_or_else(|| {
             std::thread::available_parallelism()
@@ -932,6 +940,7 @@ fn play_alphazero_selfplay(
                                         curr_player: curr,
                                         rdelta_rot: [0.0; 4],
                                         root_win_probs: Some(sr.root_win_probs),
+                                        root_margins: Some(sr.root_margins),
                                     });
                                     if gs.take_turn(&sr.chosen_move)? {
                                         break;

@@ -26,8 +26,9 @@ struct Edge {
     prior: f32,
     visits: u32,
     value_sum: [f32; 4],
+    margin_sum: [f32; 4],
     child: Option<usize>,
-    terminal_value: Option<[f32; 4]>,
+    terminal_value: Option<([f32; 4], [f32; 4])>,
 }
 
 struct Node {
@@ -36,6 +37,8 @@ struct Node {
     total_visits: u32,
     /// Initial value estimate for all `num_players` in **absolute** player indices.
     value_init: [f32; 4],
+    /// Initial predicted margin for all `num_players` in **absolute** player indices.
+    margin_init: [f32; 4],
 }
 
 /// Result of a Gumbel MCTS root search for self-play training.
@@ -48,6 +51,8 @@ pub struct GumbelSearchResult {
     /// Search-backed root win probability distribution (rotated perspective:
     /// slot `0` = `curr_player_idx`, sums to `1.0` over `0..n`).
     pub root_win_probs: [f32; 4],
+    /// Search-backed root margin estimates (rotated perspective).
+    pub root_margins: [f32; 4],
 }
 
 /// Multi-player AlphaZero / Gumbel MCTS agent using [`TriAxialNet`].
@@ -82,24 +87,25 @@ impl MctsAgent {
         self
     }
 
-    /// Maps rotated network values (`slot 0 = curr_player_idx`) back to
-    /// absolute player indices `0..n`.
+    /// Maps rotated network values & margins (`slot 0 = curr_player_idx`) back
+    /// to absolute player indices `0..n`.
     fn rotated_to_abs(
         out: &PolicyValueOutput,
         curr_player: usize,
         n: usize,
-    ) -> [f32; 4] {
-        let mut abs = [0.0f32; 4];
+    ) -> ([f32; 4], [f32; 4]) {
+        let mut abs_v = [0.0f32; 4];
+        let mut abs_m = [0.0f32; 4];
         for slot in 0..n {
             let p = (curr_player + slot) % n;
-            abs[p] = out.mcts_value(slot);
+            abs_v[p] = out.mcts_value(slot);
+            abs_m[p] = out.margins[slot];
         }
-        abs
+        (abs_v, abs_m)
     }
 
-    /// Exact terminal value vector (absolute player indices `0..n`) matching
-    /// `PolicyValueOutput::mcts_value` scale: `win_share + 0.05 * tanh(margin / 20)`.
-    fn exact_terminal_value(game: &GameState) -> [f32; 4] {
+    /// Exact terminal value & margin vectors (absolute player indices `0..n`).
+    fn exact_terminal_value(game: &GameState) -> ([f32; 4], [f32; 4]) {
         let n = game.players.len();
         let best_key = game
             .players
@@ -113,16 +119,18 @@ impl MctsAgent {
             .filter(|p| (p.score(), p.num_full_rows()) == best_key)
             .count() as f32;
         let win_share = 1.0 / winners.max(1.0);
-        let mut abs = [0.0f32; 4];
-        for (p, slot) in abs.iter_mut().take(n).enumerate() {
+        let mut abs_v = [0.0f32; 4];
+        let mut abs_m = [0.0f32; 4];
+        for p in 0..n {
             let is_win =
                 (game.players[p].score(), game.players[p].num_full_rows())
                     == best_key;
             let wp = if is_win { win_share } else { 0.0 };
             let margin = terminal_margin(game, p) as f32;
-            *slot = wp + 0.05 * (margin / 20.0).tanh();
+            abs_v[p] = wp + 0.05 * (margin / 20.0).tanh();
+            abs_m[p] = margin;
         }
-        abs
+        (abs_v, abs_m)
     }
 
     fn expand_node(
@@ -139,7 +147,7 @@ impl MctsAgent {
             scratch,
             PolicyMode::LegalOnly(&legal),
         );
-        let value_init = Self::rotated_to_abs(&out, curr, n);
+        let (value_init, margin_init) = Self::rotated_to_abs(&out, curr, n);
 
         let max_logit = legal
             .iter()
@@ -158,6 +166,7 @@ impl MctsAgent {
                 prior: p,
                 visits: 0,
                 value_sum: [0.0; 4],
+                margin_sum: [0.0; 4],
                 child: None,
                 terminal_value: None,
             });
@@ -171,6 +180,7 @@ impl MctsAgent {
             edges,
             total_visits: 0,
             value_init,
+            margin_init,
         }
     }
 
@@ -189,7 +199,7 @@ impl MctsAgent {
         let mut sim_game = root_game.clone();
         let n = root_game.players.len();
 
-        let leaf_val = loop {
+        let (leaf_val, leaf_mg) = loop {
             let edge_idx = if node_idx == 0
                 && let Some(fe) = forced_root_edge
             {
@@ -250,7 +260,7 @@ impl MctsAgent {
                 break v;
             } else {
                 let child_node = self.expand_node(&sim_game, scratch);
-                let v = child_node.value_init;
+                let v = (child_node.value_init, child_node.margin_init);
                 let child_idx = arena.len();
                 arena.push(child_node);
                 arena[node_idx].edges[edge_idx].child = Some(child_idx);
@@ -258,7 +268,7 @@ impl MctsAgent {
             }
         };
 
-        // Backpropagate leaf_val to all nodes on path.
+        // Backpropagate leaf_val & leaf_mg to all nodes on path.
         for &(ni, ei) in path.iter() {
             let node = &mut arena[ni];
             node.total_visits += 1;
@@ -266,6 +276,7 @@ impl MctsAgent {
             edge.visits += 1;
             for p in 0..n {
                 edge.value_sum[p] += leaf_val[p];
+                edge.margin_sum[p] += leaf_mg[p];
             }
         }
     }
@@ -297,11 +308,13 @@ impl MctsAgent {
             let mut improved_policy = [0.0f32; ACTION_SPACE];
             improved_policy[root.edges[0].action_id as usize] = 1.0;
             let mut root_win_probs = [0.0f32; 4];
+            let mut root_margins = [0.0f32; 4];
             let mut sum_wp = 0.0f32;
-            for (slot, dst) in root_win_probs.iter_mut().take(n).enumerate() {
+            for slot in 0..n {
                 let p = (curr + slot) % n;
                 let v = root.value_init[p].max(0.0);
-                *dst = v;
+                root_win_probs[slot] = v;
+                root_margins[slot] = root.margin_init[p];
                 sum_wp += v;
             }
             if sum_wp > 1e-6 {
@@ -318,6 +331,7 @@ impl MctsAgent {
                 improved_policy,
                 legal_mask,
                 root_win_probs,
+                root_margins,
             };
         }
 
@@ -327,7 +341,7 @@ impl MctsAgent {
 
         // Sample annealed Gumbel noise for each legal root action (stronger
         // exploration in rounds 1-2, tighter play in later rounds).
-        let gumbel_scale = if game.round_number() <= 2 { 0.75 } else { 0.35 };
+        let gumbel_scale = if game.round_number() <= 2 { 0.60 } else { 0.25 };
         let gumbels: Vec<f32> = (0..num_edges)
             .map(|_| {
                 let u: f32 = rng.random_range(1e-6f32..(1.0 - 1e-6));
@@ -461,33 +475,35 @@ impl MctsAgent {
             improved_policy[aid] *= inv;
         }
 
-        // Compute search-backed root win probabilities (rotated to `curr`)
+        // Compute search-backed root win probabilities & margins (rotated to `curr`)
         // weighted by the post-search `improved_policy` over visited edges.
         let mut root_v_abs = [0.0f32; 4];
+        let mut root_m_abs = [0.0f32; 4];
         let mut w_sum = 0.0f32;
         for e in &root_node.edges {
             if e.visits > 0 {
                 let w = improved_policy[e.action_id as usize];
                 let inv_v = 1.0 / e.visits as f32;
-                for (dst, &vs) in
-                    root_v_abs.iter_mut().zip(&e.value_sum).take(n)
-                {
-                    *dst += w * vs * inv_v;
+                for p in 0..n {
+                    root_v_abs[p] += w * e.value_sum[p] * inv_v;
+                    root_m_abs[p] += w * e.margin_sum[p] * inv_v;
                 }
                 w_sum += w;
             }
         }
         let mut root_win_probs = [0.0f32; 4];
+        let mut root_margins = [0.0f32; 4];
         let mut wp_sum = 0.0f32;
-        for (slot, dst) in root_win_probs.iter_mut().take(n).enumerate() {
+        for slot in 0..n {
             let p = (curr + slot) % n;
-            let raw_v = if w_sum > 1e-6 {
-                root_v_abs[p] / w_sum
+            let (raw_v, raw_m) = if w_sum > 1e-6 {
+                (root_v_abs[p] / w_sum, root_m_abs[p] / w_sum)
             } else {
-                root_node.value_init[p]
+                (root_node.value_init[p], root_node.margin_init[p])
             };
             let clamped = raw_v.max(0.0);
-            *dst = clamped;
+            root_win_probs[slot] = clamped;
+            root_margins[slot] = raw_m;
             wp_sum += clamped;
         }
         if wp_sum > 1e-6 {
@@ -505,6 +521,7 @@ impl MctsAgent {
             improved_policy,
             legal_mask,
             root_win_probs,
+            root_margins,
         }
     }
 }

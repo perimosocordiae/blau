@@ -572,6 +572,131 @@ def export_triaxial_json(params, num_heads: int = 4) -> str:
     return json.dumps(spec)
 
 
+def _import_linear(d: dict) -> dict:
+    in_dim = int(d["in_dim"])
+    b = np.asarray(d["b"], dtype=np.float32)
+    out_dim = len(b)
+    w = np.asarray(d["w"], dtype=np.float32).reshape(out_dim, in_dim).T.copy()
+    return {"w": jnp.asarray(w), "b": jnp.asarray(b)}
+
+
+def _import_ln(d: dict) -> dict:
+    return {
+        "g": jnp.asarray(np.asarray(d["g"], dtype=np.float32)),
+        "b": jnp.asarray(np.asarray(d["b"], dtype=np.float32)),
+    }
+
+
+def import_triaxial_json(spec_json: str) -> dict:
+    s = json.loads(spec_json)
+    d_cell = int(s["d_cell"])
+    d_model = int(s["d_model"])
+    d_pol = int(s["d_pol"])
+    return {
+        "cell_in": _import_linear(s["cell_in"]),
+        "cell_pos": jnp.asarray(
+            np.asarray(s["cell_pos"], dtype=np.float32).reshape(5, 5, d_cell)
+        ),
+        "board_blocks": [
+            {
+                "ln1": _import_ln(b["ln1"]),
+                "row_mix": jnp.asarray(
+                    np.asarray(b["row_mix"], dtype=np.float32).reshape(5, 5)
+                ),
+                "col_mix": jnp.asarray(
+                    np.asarray(b["col_mix"], dtype=np.float32).reshape(5, 5)
+                ),
+                "clr_mix": jnp.asarray(
+                    np.asarray(b["clr_mix"], dtype=np.float32).reshape(5, 5)
+                ),
+                "mix_proj": _import_linear(b["mix_proj"]),
+                "ln2": _import_ln(b["ln2"]),
+                "ff1": _import_linear(b["ff1"]),
+                "ff2": _import_linear(b["ff2"]),
+            }
+            for b in s["board_blocks"]
+        ],
+        "board_ln": _import_ln(s["board_ln"]),
+        "board_flat_proj": _import_linear(s["board_flat_proj"]),
+        "player_fuse": _import_linear(s["player_fuse"]),
+        "player_val_head": _import_linear(s["player_val_head"]),
+        "fac1": _import_linear(s["fac1"]),
+        "fac2": _import_linear(s["fac2"]),
+        "center_enc": _import_linear(s["center_enc"]),
+        "table_proj": _import_linear(s["table_proj"]),
+        "slot_emb": jnp.asarray(
+            np.asarray(s["slot_emb"], dtype=np.float32).reshape(4, d_model)
+        ),
+        "fuse_tok": _import_linear(s["fuse_tok"]),
+        "attn_blocks": [
+            {
+                "ln1": _import_ln(b["ln1"]),
+                "qkv": _import_linear(b["qkv"]),
+                "proj": _import_linear(b["proj"]),
+                "ln2": _import_ln(b["ln2"]),
+                "ff1": _import_linear(b["ff1"]),
+                "ff2": _import_linear(b["ff2"]),
+            }
+            for b in s["attn_blocks"]
+        ],
+        "head_ln": _import_ln(s["head_ln"]),
+        "head1": _import_linear(s["head1"]),
+        "head2": _import_linear(s["head2"]),
+        "pol_src_proj": _import_linear(s["pol_src_proj"]),
+        "pol_color_emb": jnp.asarray(
+            np.asarray(s["pol_color_emb"], dtype=np.float32).reshape(5, d_pol)
+        ),
+        "pol_cnt_emb": jnp.asarray(
+            np.asarray(s["pol_cnt_emb"], dtype=np.float32).reshape(6, d_pol)
+        ),
+        "pol_fit_proj": _import_linear(s["pol_fit_proj"]),
+        "pol_cell_proj": _import_linear(s["pol_cell_proj"]),
+        "pol_trash_proj": _import_linear(s["pol_trash_proj"]),
+        "pol_row_bias": jnp.asarray(
+            np.asarray(s["pol_row_bias"], dtype=np.float32).reshape(6)
+        ),
+    }
+
+
+def save_progress_plot(log_path: Path, out_png: Path, eval_sims: int) -> None:
+    if not log_path.exists():
+        return
+    recs = [
+        json.loads(line)
+        for line in log_path.read_text().splitlines()
+        if line.strip() and "wr_2p" in json.loads(line)
+    ]
+    if len(recs) < 2:
+        return
+    xs = [r["iter"] for r in recs]
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 4.6))
+    ax1.plot(xs, [r["wr_2p"] * 100 for r in recs], marker="o", label="2p WR (50% parity)")
+    ax1.plot(xs, [r["wr_3p"] * 100 for r in recs], marker="s", label="3p WR (33.3% parity)")
+    ax1.plot(xs, [r["wr_4p"] * 100 for r in recs], marker="^", label="4p WR (25% parity)")
+    ax1.axhline(50.0, ls="--", color="C0", alpha=0.3)
+    ax1.axhline(33.3, ls="--", color="C1", alpha=0.3)
+    ax1.axhline(25.0, ls="--", color="C2", alpha=0.3)
+    ax1.set_title(f"Pure-Raw Tri-Axial AlphaZero ({eval_sims} sims) vs Tier 6")
+    ax1.set_xlabel("RL Iteration (0 = bootstrap)")
+    ax1.set_ylabel("Win Rate vs Tier 6 (%)")
+    ax1.grid(True, alpha=0.3)
+    ax1.legend()
+
+    ax2.plot(xs, [r["mg_2p"] for r in recs], marker="o", label="2p Margin")
+    ax2.plot(xs, [r["mg_3p"] for r in recs], marker="s", label="3p Margin")
+    ax2.plot(xs, [r["mg_4p"] for r in recs], marker="^", label="4p Margin")
+    ax2.axhline(0.0, ls="--", color="black", alpha=0.35)
+    ax2.set_title("Mean Score Margin vs exp4 Tier 6")
+    ax2.set_xlabel("RL Iteration (0 = bootstrap)")
+    ax2.set_ylabel("Mean Margin (pts)")
+    ax2.grid(True, alpha=0.3)
+    ax2.legend()
+
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=150)
+    plt.close(fig)
+
+
 # -------------------- Parity & Latency Verification --------------------
 
 
@@ -700,7 +825,7 @@ def make_trainer(params, lr: float, weight_decay: float, total_steps: int, ema_d
         peak_value=lr,
         warmup_steps=max(1, total_steps // 20),
         decay_steps=max(2, total_steps),
-        end_value=lr * 0.05,
+        end_value=lr * 0.15,
     )
     opt = optax.chain(
         optax.clip_by_global_norm(2.0),
@@ -765,6 +890,7 @@ def main() -> None:
     ap = ArgumentParser()
     ap.add_argument("--verify_parity", action="store_true")
     ap.add_argument("--state_dir", type=Path, default=Path("az_runs/exp1"))
+    ap.add_argument("--resume_json", type=Path, default=None)
     ap.add_argument("--bootstrap_games", type=int, default=3000)
     ap.add_argument("--bootstrap_chunks", type=int, default=4)
     ap.add_argument("--bootstrap_passes", type=int, default=2)
@@ -773,10 +899,11 @@ def main() -> None:
     ap.add_argument("--selfplay_sims", type=int, default=48)
     ap.add_argument("--gumbel_max_actions", type=int, default=12)
     ap.add_argument("--eval_sims", type=int, default=64)
+    ap.add_argument("--eval_games", type=int, default=60)
     ap.add_argument("--eval_every", type=int, default=2)
     ap.add_argument("--train_steps_per_iter", type=int, default=350)
     ap.add_argument("--batch_size", type=int, default=256)
-    ap.add_argument("--replay_cap", type=int, default=300_000)
+    ap.add_argument("--replay_cap", type=int, default=400_000)
     ap.add_argument("--lr", type=float, default=1.2e-3)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
@@ -791,11 +918,19 @@ def main() -> None:
     log_path = args.state_dir / "history.jsonl"
 
     rng = np.random.default_rng(args.seed)
-    params = init_triaxial_pv_net(jax.random.PRNGKey(args.seed))
-    print(
-        f"Initialized Pure-Raw TriAxialPolicyValueNet ({count_params(params):,} params)",
-        flush=True,
-    )
+    if args.resume_json is not None:
+        params = import_triaxial_json(args.resume_json.read_text())
+        print(
+            f"Resumed Pure-Raw TriAxialPolicyValueNet ({count_params(params):,} params) "
+            f"from {args.resume_json}",
+            flush=True,
+        )
+    else:
+        params = init_triaxial_pv_net(jax.random.PRNGKey(args.seed))
+        print(
+            f"Initialized Pure-Raw TriAxialPolicyValueNet ({count_params(params):,} params)",
+            flush=True,
+        )
 
     # Phase 1: Fast supervised warm-start from Tiers 4-6 (imitation policy + multi-player value)
     bs_steps_est = (
@@ -852,6 +987,15 @@ def main() -> None:
             metrics_acc += np.asarray([float(m) for m in mets])
         return metrics_acc / max(1, n_steps)
 
+    best_excess_wr = -1e9
+
+    def excess_wr(ev: dict) -> float:
+        return (
+            (ev["wr_2p"] - 0.5)
+            + (ev["wr_3p"] - 1.0 / 3.0)
+            + (ev["wr_4p"] - 0.25)
+        ) / 3.0
+
     if args.bootstrap_chunks > 0 and args.bootstrap_games > 0:
         print(
             f"\n=== Phase 1: Supervised Warm-Start ({args.bootstrap_chunks} chunks x "
@@ -863,7 +1007,7 @@ def main() -> None:
             t0 = time.perf_counter()
             ms = []
             for g in range(args.bootstrap_games):
-                n = (2, 3, 4)[g % 3]
+                n = (2, 2, 3, 4)[g % 4]
                 picks = rng.choice(len(pool), size=n, p=[0.30, 0.45, 0.25])
                 ms.append([pool[int(i)] for i in picks])
             batch = unpack_az_batch(collect_imitation_data(ms))
@@ -895,7 +1039,13 @@ def main() -> None:
         spec_bs = export_triaxial_json(ema_params)
         (ckpt_dir / "bootstrap.json").write_text(spec_bs)
         ms_mv = measure_ms_per_move(spec_bs, args.eval_sims)
-        ev = eval_vs_tier6(spec_bs, num_sims=args.eval_sims, games_per_n=60)
+        ev = eval_vs_tier6(
+            spec_bs, num_sims=args.eval_sims, games_per_n=args.eval_games
+        )
+        ex = excess_wr(ev)
+        if ex > best_excess_wr:
+            best_excess_wr = ex
+            (ckpt_dir / "best.json").write_text(spec_bs)
         print(
             f"  [bootstrap eval vs Tier6 | {args.eval_sims} sims = {ms_mv:.1f}ms/mv] "
             f"2p={ev['wr_2p']*100:.1f}% ({ev['mg_2p']:+.2f}) | "
@@ -905,6 +1055,9 @@ def main() -> None:
         )
         with log_path.open("a") as f:
             f.write(json.dumps({"phase": "bootstrap", "iter": 0, **ev}) + "\n")
+        save_progress_plot(
+            log_path, args.state_dir / "az_progress.png", args.eval_sims
+        )
 
     # Phase 2: Iterative Gumbel AlphaZero Self-Play RL!
     print(
@@ -947,40 +1100,32 @@ def main() -> None:
             spec_new = export_triaxial_json(ema_params)
             (ckpt_dir / f"iter_{it:03d}.json").write_text(spec_new)
             (ckpt_dir / "latest.json").write_text(spec_new)
-            ev = eval_vs_tier6(spec_new, num_sims=args.eval_sims, games_per_n=60)
+            ev = eval_vs_tier6(
+                spec_new, num_sims=args.eval_sims, games_per_n=args.eval_games
+            )
+            ex = excess_wr(ev)
+            is_best = ex > best_excess_wr
+            if is_best:
+                best_excess_wr = ex
+                (ckpt_dir / "best.json").write_text(spec_new)
             rec.update(ev)
+            star = " *BEST*" if is_best else ""
             msg += (
                 f" || vs T6: 2p={ev['wr_2p']*100:.1f}%({ev['mg_2p']:+.1f}) "
                 f"3p={ev['wr_3p']*100:.1f}%({ev['mg_3p']:+.1f}) "
-                f"4p={ev['wr_4p']*100:.1f}%({ev['mg_4p']:+.1f})"
+                f"4p={ev['wr_4p']*100:.1f}%({ev['mg_4p']:+.1f}){star}"
             )
         print(msg, flush=True)
         with log_path.open("a") as f:
             f.write(json.dumps(rec) + "\n")
+        if it % args.eval_every == 0 or it == args.rl_iters:
+            save_progress_plot(
+                log_path, args.state_dir / "az_progress.png", args.eval_sims
+            )
 
-    # Save progress plot
-    recs = [
-        json.loads(line)
-        for line in log_path.read_text().splitlines()
-        if line.strip() and "wr_2p" in json.loads(line)
-    ]
-    if len(recs) >= 2:
-        xs = [r["iter"] for r in recs]
-        fig, ax = plt.subplots(figsize=(8, 4.5))
-        ax.plot(xs, [r["wr_2p"] * 100 for r in recs], marker="o", label="2p WR vs Tier 6 (50% parity)")
-        ax.plot(xs, [r["wr_3p"] * 100 for r in recs], marker="s", label="3p WR vs Tier 6 (33.3% parity)")
-        ax.plot(xs, [r["wr_4p"] * 100 for r in recs], marker="^", label="4p WR vs Tier 6 (25% parity)")
-        ax.axhline(50.0, ls="--", color="C0", alpha=0.3)
-        ax.axhline(33.3, ls="--", color="C1", alpha=0.3)
-        ax.axhline(25.0, ls="--", color="C2", alpha=0.3)
-        ax.set_title("Pure-Raw Tri-Axial Gumbel AlphaZero vs exp4 Tier 6")
-        ax.set_xlabel("RL Iteration (0 = supervised warm-start)")
-        ax.set_ylabel("Win Rate vs Tier 6 (%)")
-        ax.grid(True, alpha=0.3)
-        ax.legend()
-        fig.tight_layout()
-        fig.savefig(args.state_dir / "az_progress.png", dpi=150)
-        plt.close(fig)
+    save_progress_plot(
+        log_path, args.state_dir / "az_progress.png", args.eval_sims
+    )
 
 
 if __name__ == "__main__":
