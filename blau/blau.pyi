@@ -1,5 +1,6 @@
 FEATURE_NAMES: list[str]
 RAW_STATE_DIM: int
+ACTION_SPACE: int
 
 
 class BlauMove:
@@ -40,6 +41,12 @@ class BlauAgent:
         tactical_moves: bool = False,
         value_order_interior: bool = False,
     ) -> "BlauAgent": ...
+    @staticmethod
+    def from_triaxial_json(
+        spec_json: str,
+        num_sims: int = 64,
+        c_puct: float = 1.25,
+    ) -> "BlauAgent": ...
     def choose_action(self, game: BlauState) -> BlauMove: ...
 
 
@@ -58,6 +65,46 @@ def collect_paired_dataset(
     list[int],
     list[int],
     list[int],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+]: ...
+
+
+def triaxial_eval_raw(
+    spec_json: str,
+    raw_flat: list[float],
+) -> tuple[list[float], list[float], list[float]]: ...
+
+
+def collect_imitation_data(
+    matchups: list[list[BlauAgent]],
+    num_threads: int | None = None,
+) -> tuple[
+    bytes,
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+]: ...
+
+
+def play_alphazero_selfplay(
+    spec_json: str,
+    num_games: int,
+    num_sims: int = 48,
+    gumbel_max_actions: int = 12,
+    c_puct: float = 1.25,
+    num_threads: int | None = None,
+) -> tuple[
+    bytes,
+    list[float],
     list[float],
     list[float],
     list[float],

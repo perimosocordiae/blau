@@ -140,6 +140,23 @@ impl<'de> Deserialize<'de> for Center {
     }
 }
 
+/// Total size of the canonical action space: `10 sources (center + 9 sorted
+/// factories) × 5 colors × 6 working rows (0..5 + trash)`.
+pub const ACTION_SPACE: usize = 10 * 5 * 6;
+
+/// Canonical (factory-sorted) view of the table and public tile pools, along
+/// with the mapping from canonical factory slot (`0..num_nonempty`) back to
+/// 1-based `Move::factory_idx`.
+#[derive(Debug, Clone, Copy)]
+pub struct CanonicalTable {
+    pub factories: [[u8; 5]; 9],
+    pub slot_factory_idx: [usize; 9],
+    pub num_nonempty: usize,
+    pub center: [u8; 5],
+    pub bag: [u8; 5],
+    pub lid: [u8; 5],
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameState {
     #[serde(skip_deserializing)]
@@ -256,15 +273,32 @@ impl GameState {
     pub fn raw_table_and_bags(
         &self,
     ) -> ([[u8; 5]; 9], [u8; 5], [u8; 5], [u8; 5]) {
-        let mut factories = [[0u8; 5]; 9];
-        let mut idx = 0;
-        for f in &self.factories {
-            if !f.is_empty() && idx < 9 {
-                factories[idx] = f.0;
-                idx += 1;
+        let ct = self.canonical_table_and_bags();
+        (ct.factories, ct.center, ct.bag, ct.lid)
+    }
+
+    /// Canonical table + bag + box-lid representation plus the exact mapping
+    /// from canonical factory slot (`0..num_nonempty`) back to 1-based
+    /// `Move::factory_idx` (`1..=9`), keeping policy logits aligned 1-to-1 with
+    /// raw state factory slots.
+    pub fn canonical_table_and_bags(&self) -> CanonicalTable {
+        let mut pairs: [([u8; 5], usize); 9] = [([0; 5], 0); 9];
+        let mut num_nonempty = 0usize;
+        for (i, f) in self.factories.iter().enumerate() {
+            if !f.is_empty() && num_nonempty < 9 {
+                pairs[num_nonempty] = (f.0, i + 1);
+                num_nonempty += 1;
             }
         }
-        factories[..idx].sort_unstable_by(|a, b| b.cmp(a));
+        pairs[..num_nonempty]
+            .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut factories = [[0u8; 5]; 9];
+        let mut slot_factory_idx = [0usize; 9];
+        for i in 0..num_nonempty {
+            factories[i] = pairs[i].0;
+            slot_factory_idx[i] = pairs[i].1;
+        }
 
         let mut bag = [0u8; 5];
         for &c in &self.tile_bag {
@@ -278,7 +312,92 @@ impl GameState {
                 lid[c as usize] += 1;
             }
         }
-        (factories, self.center.counts, bag, lid)
+        CanonicalTable {
+            factories,
+            slot_factory_idx,
+            num_nonempty,
+            center: self.center.counts,
+            bag,
+            lid,
+        }
+    }
+
+    /// Returns deduplicated legal `(action_id, Move)` pairs in the canonical
+    /// `ACTION_SPACE = 300` (`slot * 30 + color * 6 + working_row`) indexing,
+    /// where `slot = 0` is center and `slot = 1..=num_nonempty` are canonically
+    /// sorted non-empty factories (duplicate factories keep only the first slot).
+    pub fn canonical_legal_actions(&self) -> Vec<(usize, Move)> {
+        let ct = self.canonical_table_and_bags();
+        let player = self.current_player();
+        let row_masks: [u8; 5] = ALL_COLORS.map(|c| player.valid_rows_mask(c));
+        let mut out = Vec::with_capacity(48);
+
+        // Slot 0: center
+        for (cidx, &cnt) in ct.center.iter().enumerate() {
+            if cnt > 0 {
+                let color = ALL_COLORS[cidx];
+                let mut mask = row_masks[cidx];
+                while mask != 0 {
+                    let row = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    out.push((
+                        cidx * 6 + row,
+                        Move {
+                            color,
+                            factory_idx: 0,
+                            working_row: row,
+                        },
+                    ));
+                }
+            }
+        }
+
+        // Slots 1..=num_nonempty: sorted factories (dedup identical adjacent factories)
+        for s in 0..ct.num_nonempty {
+            if s > 0 && ct.factories[s] == ct.factories[s - 1] {
+                continue;
+            }
+            let slot = s + 1;
+            let factory_idx = ct.slot_factory_idx[s];
+            for (cidx, &cnt) in ct.factories[s].iter().enumerate() {
+                if cnt > 0 {
+                    let color = ALL_COLORS[cidx];
+                    let mut mask = row_masks[cidx];
+                    while mask != 0 {
+                        let row = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        out.push((
+                            slot * 30 + cidx * 6 + row,
+                            Move {
+                                color,
+                                factory_idx,
+                                working_row: row,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Maps any legal `Move` to its canonical deduplicated `action_id` in `0..300`.
+    pub fn move_to_canonical_action(&self, m: &Move) -> Option<usize> {
+        let cidx = m.color as usize;
+        if cidx >= 5 || m.working_row >= 6 {
+            return None;
+        }
+        let slot = if m.is_from_center() {
+            0
+        } else {
+            let target = self.factories.get(m.factory_idx - 1)?.0;
+            let ct = self.canonical_table_and_bags();
+            // Always map to the first canonical slot with identical tile counts.
+            let pos =
+                (0..ct.num_nonempty).find(|&s| ct.factories[s] == target)?;
+            pos + 1
+        };
+        Some(slot * 30 + cidx * 6 + m.working_row)
     }
 
     fn draw_tile(&mut self) -> Option<Color> {
@@ -638,4 +757,26 @@ fn json_omits_rng_state_and_restores_without_rng() {
         "serialized GameState should not leak rng state"
     );
     let _restored: GameState = serde_json::from_str(&json).unwrap();
+}
+
+#[test]
+fn canonical_legal_actions_roundtrip_and_deduplicate() {
+    let mut rng = ChaCha8Rng::from_seed([42; 32]);
+    let mut gs = GameState::new(&["A", "B", "C", "D"], &mut rng).unwrap();
+    gs.start_round();
+    // Make two factories identical to verify deduplication.
+    gs.factories[1] = gs.factories[0];
+    let actions = gs.canonical_legal_actions();
+    assert!(!actions.is_empty());
+    for &(aid, mv) in &actions {
+        assert!(aid < ACTION_SPACE);
+        assert_eq!(gs.move_to_canonical_action(&mv), Some(aid));
+        let mut ng = gs.clone();
+        assert!(ng.take_turn(&mv).is_ok());
+    }
+    // Every move from the duplicate factory must map to a valid canonical action.
+    for mv in gs.valid_moves() {
+        let aid = gs.move_to_canonical_action(&mv).unwrap();
+        assert!(actions.iter().any(|&(a, _)| a == aid));
+    }
 }
