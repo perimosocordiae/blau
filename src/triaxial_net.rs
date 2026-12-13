@@ -14,6 +14,23 @@ use crate::game_state::{ACTION_SPACE, GameState};
 use crate::player_move::Move;
 use crate::value_model::{RAW_PLAYER_DIM, RAW_STATE_DIM, extract_raw_state};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
+
+const BINARY_MAGIC: &[u8; 4] = b"BLAZ";
+const BINARY_VERSION: u32 = 1;
+
+/// Returns the embedded pure-raw Tri-Axial AlphaZero network
+/// (`models/triaxial_winner.bin`), decoded once and shared across agents.
+pub fn default_triaxial_net() -> Arc<TriAxialNet> {
+    static MODEL: OnceLock<Arc<TriAxialNet>> = OnceLock::new();
+    Arc::clone(MODEL.get_or_init(|| {
+        let net = TriAxialNet::from_bytes(include_bytes!(
+            "../models/triaxial_winner.bin"
+        ))
+        .expect("embedded models/triaxial_winner.bin must be valid");
+        Arc::new(net)
+    }))
+}
 
 /// Cell `(r, c)` color index: `(c + 5 - r) % 5`.
 const CELL_COLOR: [[usize; 5]; 5] = [
@@ -598,6 +615,252 @@ impl TriAxialNet {
     pub fn from_json(json: &str) -> Result<Self, String> {
         let net: Self =
             serde_json::from_str(json).map_err(|e| e.to_string())?;
+        net.validate()?;
+        Ok(net)
+    }
+
+    /// Serializes the network into the compact lossless little-endian `f32`
+    /// binary format (`BLAZ` v1).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        fn w_u32(buf: &mut Vec<u8>, v: usize) {
+            buf.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        fn w_f32s(buf: &mut Vec<u8>, xs: &[f32]) {
+            for &x in xs {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        fn w_vec(buf: &mut Vec<u8>, xs: &[f32]) {
+            w_u32(buf, xs.len());
+            w_f32s(buf, xs);
+        }
+        fn w_lin(buf: &mut Vec<u8>, l: &LinearF32) {
+            w_u32(buf, l.in_dim);
+            w_u32(buf, l.b.len());
+            w_f32s(buf, &l.w);
+            w_f32s(buf, &l.b);
+        }
+        fn w_ln(buf: &mut Vec<u8>, ln: &LayerNormF32) {
+            w_u32(buf, ln.g.len());
+            w_f32s(buf, &ln.g);
+            w_f32s(buf, &ln.b);
+        }
+
+        let mut buf = Vec::with_capacity(640 * 1024);
+        buf.extend_from_slice(BINARY_MAGIC);
+        buf.extend_from_slice(&BINARY_VERSION.to_le_bytes());
+        w_u32(&mut buf, self.d_cell);
+        w_u32(&mut buf, self.d_model);
+        w_u32(&mut buf, self.d_fac);
+        w_u32(&mut buf, self.d_pol);
+        w_u32(&mut buf, self.num_heads);
+        w_u32(&mut buf, self.board_blocks.len());
+        w_u32(&mut buf, self.attn_blocks.len());
+
+        w_lin(&mut buf, &self.cell_in);
+        w_vec(&mut buf, &self.cell_pos);
+        for blk in &self.board_blocks {
+            w_ln(&mut buf, &blk.ln1);
+            w_vec(&mut buf, &blk.row_mix);
+            w_vec(&mut buf, &blk.col_mix);
+            w_vec(&mut buf, &blk.clr_mix);
+            w_lin(&mut buf, &blk.mix_proj);
+            w_ln(&mut buf, &blk.ln2);
+            w_lin(&mut buf, &blk.ff1);
+            w_lin(&mut buf, &blk.ff2);
+        }
+        w_ln(&mut buf, &self.board_ln);
+        w_lin(&mut buf, &self.board_flat_proj);
+        w_lin(&mut buf, &self.player_fuse);
+        w_lin(&mut buf, &self.player_val_head);
+
+        w_lin(&mut buf, &self.fac1);
+        w_lin(&mut buf, &self.fac2);
+        w_lin(&mut buf, &self.center_enc);
+        w_lin(&mut buf, &self.table_proj);
+
+        w_vec(&mut buf, &self.slot_emb);
+        w_lin(&mut buf, &self.fuse_tok);
+        for blk in &self.attn_blocks {
+            w_ln(&mut buf, &blk.ln1);
+            w_lin(&mut buf, &blk.qkv);
+            w_lin(&mut buf, &blk.proj);
+            w_ln(&mut buf, &blk.ln2);
+            w_lin(&mut buf, &blk.ff1);
+            w_lin(&mut buf, &blk.ff2);
+        }
+
+        w_ln(&mut buf, &self.head_ln);
+        w_lin(&mut buf, &self.head1);
+        w_lin(&mut buf, &self.head2);
+
+        w_lin(&mut buf, &self.pol_src_proj);
+        w_vec(&mut buf, &self.pol_color_emb);
+        w_vec(&mut buf, &self.pol_cnt_emb);
+        w_lin(&mut buf, &self.pol_fit_proj);
+        w_lin(&mut buf, &self.pol_cell_proj);
+        w_lin(&mut buf, &self.pol_trash_proj);
+        w_vec(&mut buf, &self.pol_row_bias);
+        buf
+    }
+
+    /// Deserializes a network from the compact little-endian `f32` binary format.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        struct Reader<'a> {
+            buf: &'a [u8],
+            pos: usize,
+        }
+        impl<'a> Reader<'a> {
+            fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+                let end =
+                    self.pos.checked_add(n).ok_or("binary offset overflow")?;
+                if end > self.buf.len() {
+                    return Err("unexpected EOF in TriAxialNet binary".into());
+                }
+                let s = &self.buf[self.pos..end];
+                self.pos = end;
+                Ok(s)
+            }
+            fn u32(&mut self) -> Result<u32, String> {
+                let b: [u8; 4] = self.take(4)?.try_into().unwrap();
+                Ok(u32::from_le_bytes(b))
+            }
+            fn f32s(&mut self, len: usize) -> Result<Vec<f32>, String> {
+                let raw =
+                    self.take(len.checked_mul(4).ok_or("size overflow")?)?;
+                let mut out = Vec::with_capacity(len);
+                for chunk in raw.as_chunks::<4>().0 {
+                    out.push(f32::from_le_bytes(*chunk));
+                }
+                Ok(out)
+            }
+            fn vec(&mut self) -> Result<Vec<f32>, String> {
+                let len = self.u32()? as usize;
+                self.f32s(len)
+            }
+            fn linear(&mut self) -> Result<LinearF32, String> {
+                let in_dim = self.u32()? as usize;
+                let out_dim = self.u32()? as usize;
+                let w = self.f32s(
+                    in_dim
+                        .checked_mul(out_dim)
+                        .ok_or("linear size overflow")?,
+                )?;
+                let b = self.f32s(out_dim)?;
+                Ok(LinearF32 { in_dim, w, b })
+            }
+            fn ln(&mut self) -> Result<LayerNormF32, String> {
+                let dim = self.u32()? as usize;
+                let g = self.f32s(dim)?;
+                let b = self.f32s(dim)?;
+                Ok(LayerNormF32 { g, b })
+            }
+        }
+
+        let mut r = Reader { buf: bytes, pos: 0 };
+        if r.take(4)? != BINARY_MAGIC {
+            return Err("invalid TriAxialNet binary magic".into());
+        }
+        let ver = r.u32()?;
+        if ver != BINARY_VERSION {
+            return Err(format!(
+                "unsupported TriAxialNet binary version {ver}"
+            ));
+        }
+        let d_cell = r.u32()? as usize;
+        let d_model = r.u32()? as usize;
+        let d_fac = r.u32()? as usize;
+        let d_pol = r.u32()? as usize;
+        let num_heads = r.u32()? as usize;
+        let n_board = r.u32()? as usize;
+        let n_attn = r.u32()? as usize;
+
+        let cell_in = r.linear()?;
+        let cell_pos = r.vec()?;
+        let mut board_blocks = Vec::with_capacity(n_board);
+        for _ in 0..n_board {
+            board_blocks.push(TriAxialBlock {
+                ln1: r.ln()?,
+                row_mix: r.vec()?,
+                col_mix: r.vec()?,
+                clr_mix: r.vec()?,
+                mix_proj: r.linear()?,
+                ln2: r.ln()?,
+                ff1: r.linear()?,
+                ff2: r.linear()?,
+            });
+        }
+        let board_ln = r.ln()?;
+        let board_flat_proj = r.linear()?;
+        let player_fuse = r.linear()?;
+        let player_val_head = r.linear()?;
+
+        let fac1 = r.linear()?;
+        let fac2 = r.linear()?;
+        let center_enc = r.linear()?;
+        let table_proj = r.linear()?;
+
+        let slot_emb = r.vec()?;
+        let fuse_tok = r.linear()?;
+        let mut attn_blocks = Vec::with_capacity(n_attn);
+        for _ in 0..n_attn {
+            attn_blocks.push(AttnBlock {
+                ln1: r.ln()?,
+                qkv: r.linear()?,
+                proj: r.linear()?,
+                ln2: r.ln()?,
+                ff1: r.linear()?,
+                ff2: r.linear()?,
+            });
+        }
+
+        let head_ln = r.ln()?;
+        let head1 = r.linear()?;
+        let head2 = r.linear()?;
+
+        let pol_src_proj = r.linear()?;
+        let pol_color_emb = r.vec()?;
+        let pol_cnt_emb = r.vec()?;
+        let pol_fit_proj = r.linear()?;
+        let pol_cell_proj = r.linear()?;
+        let pol_trash_proj = r.linear()?;
+        let pol_row_bias = r.vec()?;
+
+        if r.pos != bytes.len() {
+            return Err("trailing bytes in TriAxialNet binary".into());
+        }
+
+        let net = Self {
+            d_cell,
+            d_model,
+            d_fac,
+            d_pol,
+            num_heads,
+            cell_in,
+            cell_pos,
+            board_blocks,
+            board_ln,
+            board_flat_proj,
+            player_fuse,
+            player_val_head,
+            fac1,
+            fac2,
+            center_enc,
+            table_proj,
+            slot_emb,
+            fuse_tok,
+            attn_blocks,
+            head_ln,
+            head1,
+            head2,
+            pol_src_proj,
+            pol_color_emb,
+            pol_cnt_emb,
+            pol_fit_proj,
+            pol_cell_proj,
+            pol_trash_proj,
+            pol_row_bias,
+        };
         net.validate()?;
         Ok(net)
     }
@@ -1400,6 +1663,66 @@ impl TriAxialNet {
             policy_logits,
             win_probs,
             margins,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    #[test]
+    fn embedded_triaxial_binary_roundtrip_and_legal_only_parity() {
+        let embedded = include_bytes!("../models/triaxial_winner.bin");
+        let net = default_triaxial_net();
+        assert_eq!(net.to_bytes(), embedded);
+
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        for n in [2usize, 3, 4] {
+            let names: Vec<String> = (0..n).map(|i| format!("P{i}")).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut gs = GameState::new(&refs, &mut rng).unwrap();
+            gs.start_round();
+
+            let mut scratch = net.new_scratch();
+            let full = net.evaluate_game_with_policy_mode(
+                &gs,
+                &mut scratch,
+                PolicyMode::Full,
+            );
+            let legal = gs.canonical_legal_actions();
+            let partial = net.evaluate_game_with_policy_mode(
+                &gs,
+                &mut scratch,
+                PolicyMode::LegalOnly(&legal),
+            );
+            let val_only = net.evaluate_game_with_policy_mode(
+                &gs,
+                &mut scratch,
+                PolicyMode::None,
+            );
+
+            let wp_sum: f32 = full.win_probs[..n].iter().sum();
+            assert!((wp_sum - 1.0).abs() < 1e-5, "win_probs sum = {wp_sum}");
+            for p in 0..n {
+                assert!(
+                    (full.win_probs[p] - partial.win_probs[p]).abs() < 1e-6
+                );
+                assert!(
+                    (full.win_probs[p] - val_only.win_probs[p]).abs() < 1e-6
+                );
+                assert!((full.margins[p] - partial.margins[p]).abs() < 1e-5);
+                assert!((full.margins[p] - val_only.margins[p]).abs() < 1e-5);
+            }
+            for &(aid, _) in &legal {
+                assert!(
+                    (full.policy_logits[aid] - partial.policy_logits[aid])
+                        .abs()
+                        < 1e-5
+                );
+            }
         }
     }
 }

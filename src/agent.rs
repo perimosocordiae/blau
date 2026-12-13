@@ -1,9 +1,11 @@
 use crate::game_state::{GameState, TwoPlayerRoundKey};
+use crate::mcts::MctsAgent;
 use crate::player_move::Move;
 use crate::player_state::played_column;
+use crate::triaxial_net::default_triaxial_net;
 #[cfg(test)]
 use crate::value_model::LinearValueModel;
-use crate::value_model::{ValueModel, default_trained_model};
+use crate::value_model::ValueModel;
 use blau_api::AiLevel;
 use rand::seq::IndexedRandom;
 use std::collections::HashMap;
@@ -16,57 +18,27 @@ pub fn create_agent(level: AiLevel) -> Box<dyn Agent + Send + Sync> {
 }
 
 /// Constructs an AI agent for a concrete 0-based tier (`0..NUM_AGENT_TIERS`),
-/// starting from the original `GreedyAgent` at tier 0 and scaling cleanly
-/// across trained direct-eval adversarial search tiers in both 2p and 4p:
+/// starting from the classic `GreedyAgent` at tier 0 and scaling strictly
+/// monotonically across pure-raw Tri-Axial AlphaZero MCTS tiers in both 2p and 4p:
 ///
-/// - 0 (2p: 1500, 4p: 1500): fast hand-tuned positional greedy heuristic
-/// - 1 (2p: 1670, 4p: 1544): 1-ply trained mid-round MLP (no search)
-/// - 2 (2p: 1823, 4p: 1580): narrow 2-ply direct-eval MLP search (b=2, rb=4)
-/// - 3 (2p: 2018, 4p: 1556): tactical 2/3-ply direct-eval MLP search (b=4, rb=6)
-/// - 4 (2p: 2079, 4p: 1585): tactical 3/4-ply direct-eval MLP search (b=4, rb=6)
-/// - 5 (2p: 2215, 4p: 1571): 2-stage 3/5-ply direct-eval MLP search (b=4, rb=8)
-/// - 6 (2p: 2274, 4p: 1586): 2-stage 3/6-ply direct-eval MLP search (b=4, rb=8)
+/// - 0 (2p: 1500, 4p: 1500,  0.01ms/mv): fast hand-tuned positional greedy heuristic
+/// - 1 (2p: 1668, 4p: 1616,  0.18ms/mv): pure-raw Tri-Axial policy (1 sim / zero search)
+/// - 2 (2p: 1751, 4p: 1635,  0.53ms/mv): pure-raw Tri-Axial MCTS (4 sims)
+/// - 3 (2p: 1816, 4p: 1636,  1.22ms/mv): pure-raw Tri-Axial MCTS (12 sims)
+/// - 4 (2p: 1892, 4p: 1659,  2.99ms/mv): pure-raw Tri-Axial MCTS (32 sims)
+/// - 5 (2p: 1995, 4p: 1686,  7.05ms/mv): pure-raw Tri-Axial MCTS (80 sims)
+/// - 6 (2p: 2061, 4p: 1717, 26.40ms/mv): pure-raw Tri-Axial MCTS (256 sims)
 pub fn create_agent_by_index(
     difficulty: usize,
 ) -> Box<dyn Agent + Send + Sync> {
     match difficulty {
         0 => Box::<GreedyAgent>::default(),
-        1 => Box::new(
-            AdversarialSearchAgent::new(4, 1, default_trained_model())
-                .with_root_branches(8)
-                .with_two_player_plies(1),
-        ),
-        2 => Box::new(
-            AdversarialSearchAgent::new(2, 2, default_trained_model())
-                .with_root_branches(4)
-                .with_two_player_plies(2),
-        ),
-        3 => Box::new(
-            AdversarialSearchAgent::new(4, 2, default_trained_model())
-                .with_root_branches(6)
-                .with_two_player_plies(3)
-                .with_tactical_moves(true),
-        ),
-        4 => Box::new(
-            AdversarialSearchAgent::new(4, 3, default_trained_model())
-                .with_root_branches(6)
-                .with_two_player_plies(4)
-                .with_tactical_moves(true),
-        ),
-        5 => Box::new(
-            AdversarialSearchAgent::new(4, 3, default_trained_model())
-                .with_root_branches(8)
-                .with_two_player_plies(5)
-                .with_tactical_moves(true)
-                .with_value_order_interior(true),
-        ),
-        _ => Box::new(
-            AdversarialSearchAgent::new(4, 3, default_trained_model())
-                .with_root_branches(8)
-                .with_two_player_plies(6)
-                .with_tactical_moves(true)
-                .with_value_order_interior(true),
-        ),
+        1 => Box::new(MctsAgent::new(default_triaxial_net(), 1)),
+        2 => Box::new(MctsAgent::new(default_triaxial_net(), 4)),
+        3 => Box::new(MctsAgent::new(default_triaxial_net(), 12)),
+        4 => Box::new(MctsAgent::new(default_triaxial_net(), 32)),
+        5 => Box::new(MctsAgent::new(default_triaxial_net(), 80)),
+        _ => Box::new(MctsAgent::new(default_triaxial_net(), 256)),
     }
 }
 
