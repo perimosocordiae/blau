@@ -1,8 +1,10 @@
-use blau_api::{DynSafeGameAPI, GameAPI, PlayerInfo, Result};
+use std::ops::RangeInclusive;
+
+use blau_api::{GameAPI, PlayerInfo, Result, ranks_from_keys};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    agent::{Agent, create_agent},
+    agent::{Agent, NUM_AGENT_TIERS, create_agent, create_agent_by_index},
     game_state::GameState,
     player_move,
 };
@@ -72,10 +74,10 @@ pub struct BlauAPI {
 }
 
 impl BlauAPI {
-    fn do_action<F: FnMut(&str, &str)>(
+    fn do_action(
         &mut self,
         action: &MoveMessage,
-        mut notice_cb: F,
+        notice_cb: &mut dyn FnMut(&str, &str),
     ) -> Result<()> {
         let player_idx = self.state.curr_player_idx;
         let round_over = self.state.take_turn(&action.to_move()?)?;
@@ -120,14 +122,14 @@ impl BlauAPI {
             if agent.is_none() { Some(idx) } else { None }
         })
     }
-    fn process_agents<F: FnMut(&str, &str)>(
+    fn process_agents(
         &mut self,
-        mut notice_cb: F,
+        notice_cb: &mut dyn FnMut(&str, &str),
     ) -> Result<()> {
         while !self.game_over {
             if let Some(ai) = &self.agents[self.state.curr_player_idx] {
                 let mv = ai.choose_action(&self.state);
-                self.do_action(&MoveMessage::from_move(&mv), &mut notice_cb)?;
+                self.do_action(&MoveMessage::from_move(&mv), notice_cb)?;
             } else if let Some(tutor) = &self.tutor {
                 let tutor_mv = tutor.choose_action(&self.state);
                 // Send tutor move to human player.
@@ -144,6 +146,10 @@ impl BlauAPI {
     }
 }
 impl GameAPI for BlauAPI {
+    fn player_count_range() -> RangeInclusive<usize> {
+        2..=4
+    }
+
     fn init(players: &[PlayerInfo], params: Option<&str>) -> Result<Self> {
         let params: GameParams = match params {
             Some(p) => serde_json::from_str(p)?,
@@ -154,11 +160,11 @@ impl GameAPI for BlauAPI {
             players.iter().map(|p| p.id.as_str()).collect();
         let state = GameState::new(&player_names, &mut rng)?;
         let player_ids = players.iter().map(|p| p.id.clone()).collect();
-        let agents = players
-            .iter()
-            .map(|p| p.level.map(|lvl| create_agent(lvl as usize)))
-            .collect::<Vec<_>>();
-        let tutor = params.tutor_mode.then(|| create_agent(2));
+        let agents =
+            players.iter().map(|p| p.level.map(create_agent)).collect();
+        let tutor = params
+            .tutor_mode
+            .then(|| create_agent_by_index(NUM_AGENT_TIERS - 1));
         Ok(Self {
             state,
             player_ids,
@@ -168,20 +174,21 @@ impl GameAPI for BlauAPI {
         })
     }
 
-    fn restore(player_info: &[PlayerInfo], final_state: &str) -> Result<Self> {
+    fn restore(player_ids: &[String], final_state: &str) -> Result<Self> {
         let fs: GameState = serde_json::from_str(final_state)?;
         Ok(Self {
             state: fs,
-            player_ids: player_info.iter().map(|p| p.id.clone()).collect(),
+            player_ids: player_ids.to_vec(),
             agents: vec![], // No agents in restored game.
             game_over: true,
             tutor: None, // Tutor games are not stored.
         })
     }
-    fn start<F: FnMut(&str, &str)>(
+
+    fn start(
         &mut self,
         game_id: i64,
-        mut notice_cb: F,
+        notice_cb: &mut dyn FnMut(&str, &str),
     ) -> Result<()> {
         self.state.start_round();
         let msg = GameMessage::Start { game_id };
@@ -194,23 +201,21 @@ impl GameAPI for BlauAPI {
         Ok(())
     }
 
-    fn process_action<F: FnMut(&str, &str)>(
+    fn process_action(
         &mut self,
         action: &str,
-        mut notice_cb: F,
+        notice_cb: &mut dyn FnMut(&str, &str),
     ) -> Result<()> {
         if self.game_over {
             return Err("Game is over".into());
         }
         let action: MoveMessage = serde_json::from_str(action)?;
-        self.do_action(&action, &mut notice_cb)?;
+        self.do_action(&action, notice_cb)?;
         // Advance to wait for the next player action.
-        self.process_agents(&mut notice_cb)?;
+        self.process_agents(notice_cb)?;
         Ok(())
     }
-}
 
-impl DynSafeGameAPI for BlauAPI {
     fn is_game_over(&self) -> bool {
         self.game_over
     }
@@ -234,6 +239,16 @@ impl DynSafeGameAPI for BlauAPI {
         self.state.players.iter().map(|p| p.score()).collect()
     }
 
+    fn player_ranks(&self) -> Vec<usize> {
+        let keys: Vec<(i32, i32)> = self
+            .state
+            .players
+            .iter()
+            .map(|p| (p.score(), p.num_full_rows()))
+            .collect();
+        ranks_from_keys(&keys)
+    }
+
     fn should_persist(&self) -> bool {
         self.tutor.is_none()
     }
@@ -241,16 +256,17 @@ impl DynSafeGameAPI for BlauAPI {
 
 #[test]
 fn exercise_api() {
+    assert_eq!(BlauAPI::player_count_range(), 2..=4);
     let players = vec![
-        PlayerInfo::human("foo".into()),
-        PlayerInfo::ai("bot".into(), 1),
+        PlayerInfo::human("foo"),
+        PlayerInfo::ai("bot", 1, (NUM_AGENT_TIERS - 1) as u8),
     ];
     let mut game: BlauAPI =
         GameAPI::init(&players, Some(r#"{"tutor_mode": true}"#)).unwrap();
     assert!(!game.should_persist());
 
     let mut num_notices = 0;
-    game.start(1234, |id, msg| {
+    game.start(1234, &mut |id, msg| {
         assert_eq!(id, "foo");
         match num_notices {
             // First notice is the start message.
@@ -277,7 +293,7 @@ fn exercise_api() {
     let mv = game.state.valid_moves()[0];
     game.process_action(
         &serde_json::to_string(&MoveMessage::from_move(&mv)).unwrap(),
-        |id, msg| {
+        &mut |id, msg| {
             assert_eq!(id, "foo");
             assert!(msg.starts_with("{"));
             num_notices += 1;
@@ -297,10 +313,7 @@ fn init_rejects_empty_players() {
 fn winner_tie_breaks_by_full_rows() {
     use crate::colors::Color;
 
-    let players = vec![
-        PlayerInfo::human("alice".into()),
-        PlayerInfo::human("bob".into()),
-    ];
+    let players = vec![PlayerInfo::human("alice"), PlayerInfo::human("bob")];
     let mut game = BlauAPI::init(&players, None).unwrap();
     // Set up end of final round: only 1 tile left (in factory 1) to play.
     game.state.curr_player_idx = 1; // bob's turn to take the final tile
@@ -323,14 +336,27 @@ fn winner_tie_breaks_by_full_rows() {
         factory: 0,
         working: 5, // trash -> -1 clamped to 0, + 7 col bonus = 7
     };
-    game.process_action(&serde_json::to_string(&mv).unwrap(), |id, msg| {
-        if id == "alice" {
-            end_msg = msg.to_string();
-        }
-    })
+    game.process_action(
+        &serde_json::to_string(&mv).unwrap(),
+        &mut |id, msg| {
+            if id == "alice" {
+                end_msg = msg.to_string();
+            }
+        },
+    )
     .unwrap();
     assert!(game.is_game_over());
     assert_eq!(game.player_scores(), vec![7, 7]);
+    assert_eq!(game.player_ranks(), vec![1, 2]);
     let parsed: serde_json::Value = serde_json::from_str(&end_msg).unwrap();
     assert_eq!(parsed["winner"], "alice");
+
+    // Verify restore works with player_ids: &[String] and preserves ranks.
+    let saved = game.final_state().unwrap();
+    let restored =
+        BlauAPI::restore(&["alice".to_string(), "bob".to_string()], &saved)
+            .unwrap();
+    assert!(restored.is_game_over());
+    assert_eq!(restored.player_scores(), vec![7, 7]);
+    assert_eq!(restored.player_ranks(), vec![1, 2]);
 }

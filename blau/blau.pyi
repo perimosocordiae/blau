@@ -32,13 +32,11 @@ class BlauAgent:
     @staticmethod
     def from_model_json(
         spec_json: str,
-        num_branches: int = 6,
-        max_depth: int = 1,
-        search_plies: int | None = None,
+        num_branches: int = 4,
+        search_plies: int = 3,
         root_branches: int | None = None,
         two_player_plies: int | None = None,
         tactical_moves: bool = False,
-        direct_eval: bool = False,
         value_order_interior: bool = False,
     ) -> "BlauAgent": ...
     def choose_action(self, game: BlauState) -> BlauMove: ...

@@ -1,6 +1,4 @@
-use crate::agent::{
-    AdversarialSearchAgent, Agent, RoundPlanningAgent, create_agent,
-};
+use crate::agent::{AdversarialSearchAgent, Agent, create_agent_by_index};
 use crate::game_state;
 use crate::player_move;
 use crate::value_model::{
@@ -133,59 +131,45 @@ impl BlauAgent {
     #[new]
     fn new(difficulty: usize) -> Self {
         Self {
-            ga: Arc::from(create_agent(difficulty)),
+            ga: Arc::from(create_agent_by_index(difficulty)),
         }
     }
 
     #[staticmethod]
     #[pyo3(signature = (
         spec_json,
-        num_branches = 6,
-        max_depth = 1,
-        search_plies = None,
+        num_branches = 4,
+        search_plies = 3,
         root_branches = None,
         two_player_plies = None,
         tactical_moves = false,
-        direct_eval = false,
         value_order_interior = false,
     ))]
-    #[allow(clippy::too_many_arguments)]
     fn from_model_json(
         spec_json: &str,
         num_branches: usize,
-        max_depth: usize,
-        search_plies: Option<usize>,
+        search_plies: usize,
         root_branches: Option<usize>,
         two_player_plies: Option<usize>,
         tactical_moves: bool,
-        direct_eval: bool,
         value_order_interior: bool,
     ) -> PyResult<Self> {
         let spec: ValueModelSpec = serde_json::from_str(spec_json)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let model = spec.build().map_err(PyValueError::new_err)?;
-        let ga: Arc<dyn Agent + Send + Sync> = if let Some(plies) = search_plies
-        {
-            let mut agent =
-                AdversarialSearchAgent::new(num_branches, plies, model)
-                    .with_tactical_moves(tactical_moves)
-                    .with_direct_eval(direct_eval)
-                    .with_value_order_interior(value_order_interior);
-            if let Some(rb) = root_branches {
-                agent = agent.with_root_branches(rb);
-            }
-            if let Some(tp) = two_player_plies {
-                agent = agent.with_two_player_plies(tp);
-            }
-            Arc::new(agent)
-        } else {
-            Arc::new(RoundPlanningAgent::with_value_model(
-                num_branches,
-                max_depth,
-                model,
-            ))
-        };
-        Ok(Self { ga })
+        let mut agent =
+            AdversarialSearchAgent::new(num_branches, search_plies, model)
+                .with_tactical_moves(tactical_moves)
+                .with_value_order_interior(value_order_interior);
+        if let Some(rb) = root_branches {
+            agent = agent.with_root_branches(rb);
+        }
+        if let Some(tp) = two_player_plies {
+            agent = agent.with_two_player_plies(tp);
+        }
+        Ok(Self {
+            ga: Arc::new(agent),
+        })
     }
 
     fn choose_action(&self, game: PyRef<'_, BlauState>) -> BlauMove {

@@ -1,20 +1,72 @@
 use crate::game_state::{GameState, TwoPlayerRoundKey};
 use crate::player_move::Move;
 use crate::player_state::played_column;
-use crate::value_model::{LinearValueModel, ScoreValueModel, ValueModel};
+#[cfg(test)]
+use crate::value_model::LinearValueModel;
+use crate::value_model::{ValueModel, default_trained_model};
+use blau_api::AiLevel;
 use rand::seq::IndexedRandom;
 use std::collections::HashMap;
 
-pub fn create_agent(difficulty: usize) -> Box<dyn Agent + Send + Sync> {
+/// Number of distinct AI difficulty tiers exposed via [`create_agent`].
+pub const NUM_AGENT_TIERS: usize = 7;
+
+pub fn create_agent(level: AiLevel) -> Box<dyn Agent + Send + Sync> {
+    create_agent_by_index(level.to_index(NUM_AGENT_TIERS))
+}
+
+/// Constructs an AI agent for a concrete 0-based tier (`0..NUM_AGENT_TIERS`),
+/// starting from the original `GreedyAgent` at tier 0 and scaling cleanly
+/// across trained direct-eval adversarial search tiers in both 2p and 4p:
+///
+/// - 0 (2p: 1500, 4p: 1500): fast hand-tuned positional greedy heuristic
+/// - 1 (2p: 1670, 4p: 1544): 1-ply trained mid-round MLP (no search)
+/// - 2 (2p: 1823, 4p: 1580): narrow 2-ply direct-eval MLP search (b=2, rb=4)
+/// - 3 (2p: 2018, 4p: 1556): tactical 2/3-ply direct-eval MLP search (b=4, rb=6)
+/// - 4 (2p: 2079, 4p: 1585): tactical 3/4-ply direct-eval MLP search (b=4, rb=6)
+/// - 5 (2p: 2215, 4p: 1571): 2-stage 3/5-ply direct-eval MLP search (b=4, rb=8)
+/// - 6 (2p: 2274, 4p: 1586): 2-stage 3/6-ply direct-eval MLP search (b=4, rb=8)
+pub fn create_agent_by_index(
+    difficulty: usize,
+) -> Box<dyn Agent + Send + Sync> {
     match difficulty {
         0 => Box::<GreedyAgent>::default(),
-        1 => Box::new(RoundPlanningAgent::new(6, 0)),
-        2 => Box::new(RoundPlanningAgent::new(6, 1)),
-        _ => Box::new(RoundPlanningAgent::with_value_model(
-            6,
-            1,
-            LinearValueModel::default(),
-        )),
+        1 => Box::new(
+            AdversarialSearchAgent::new(4, 1, default_trained_model())
+                .with_root_branches(8)
+                .with_two_player_plies(1),
+        ),
+        2 => Box::new(
+            AdversarialSearchAgent::new(2, 2, default_trained_model())
+                .with_root_branches(4)
+                .with_two_player_plies(2),
+        ),
+        3 => Box::new(
+            AdversarialSearchAgent::new(4, 2, default_trained_model())
+                .with_root_branches(6)
+                .with_two_player_plies(3)
+                .with_tactical_moves(true),
+        ),
+        4 => Box::new(
+            AdversarialSearchAgent::new(4, 3, default_trained_model())
+                .with_root_branches(6)
+                .with_two_player_plies(4)
+                .with_tactical_moves(true),
+        ),
+        5 => Box::new(
+            AdversarialSearchAgent::new(4, 3, default_trained_model())
+                .with_root_branches(8)
+                .with_two_player_plies(5)
+                .with_tactical_moves(true)
+                .with_value_order_interior(true),
+        ),
+        _ => Box::new(
+            AdversarialSearchAgent::new(4, 3, default_trained_model())
+                .with_root_branches(8)
+                .with_two_player_plies(6)
+                .with_tactical_moves(true)
+                .with_value_order_interior(true),
+        ),
     }
 }
 
@@ -281,95 +333,6 @@ impl Default for GreedyAgent {
     }
 }
 
-pub struct RoundPlanningAgent {
-    num_branches: usize,
-    max_depth: usize,
-    greedy: GreedyAgent,
-    value_model: Box<dyn ValueModel>,
-}
-
-impl Agent for RoundPlanningAgent {
-    fn choose_action(&self, game: &GameState) -> Move {
-        self.candidate_moves(game)
-            .into_iter()
-            .map(|m| {
-                let val = self.evaluate_move(game, &m, self.max_depth);
-                (m, val)
-            })
-            .max_by(|(_, va), (_, vb)| va.total_cmp(vb))
-            .map(|(m, _)| m)
-            .unwrap()
-    }
-}
-
-impl RoundPlanningAgent {
-    pub fn new(num_branches: usize, max_depth: usize) -> Self {
-        Self::with_value_model(num_branches, max_depth, ScoreValueModel)
-    }
-
-    pub fn with_value_model(
-        num_branches: usize,
-        max_depth: usize,
-        value_model: impl ValueModel + 'static,
-    ) -> Self {
-        Self {
-            num_branches,
-            max_depth,
-            greedy: GreedyAgent::new(),
-            value_model: Box::new(value_model),
-        }
-    }
-
-    fn evaluate_move(&self, game: &GameState, m: &Move, depth: usize) -> f64 {
-        let mut ng = game.clone();
-        let my_idx = game.curr_player_idx;
-        if ng.take_turn(m).unwrap() {
-            ng.finish_round().unwrap();
-            self.value_model.evaluate(&ng, my_idx)
-        } else {
-            self.rollout(my_idx, &mut ng, depth)
-        }
-    }
-    fn candidate_moves(&self, game: &GameState) -> Vec<Move> {
-        let ctx = TurnContext::new(game);
-        let mut top: Vec<(Move, (i32, i32))> =
-            Vec::with_capacity(self.num_branches);
-        game.for_each_unique_valid_move_with_count(|m, num_tiles| {
-            let score = self.greedy.score_move(game, &ctx, &m, num_tiles);
-            if top.len() < self.num_branches {
-                top.push((m, score));
-            } else if let Some((min_idx, &(_, min_score))) =
-                top.iter().enumerate().min_by_key(|(_, (_, s))| *s)
-                && score >= min_score
-            {
-                top[min_idx] = (m, score);
-            }
-        });
-        if top.is_empty() {
-            panic!("No moves to choose from! GameState: {:?}", game);
-        }
-        top.into_iter().map(|(m, _)| m).collect()
-    }
-    fn rollout(&self, idx: usize, game: &mut GameState, depth: usize) -> f64 {
-        loop {
-            if depth > 0 && game.curr_player_idx == idx {
-                return self
-                    .candidate_moves(game)
-                    .into_iter()
-                    .map(|m| self.evaluate_move(game, &m, depth - 1))
-                    .max_by(f64::total_cmp)
-                    .unwrap();
-            } else {
-                let m = self.greedy.choose_action(game);
-                if game.take_turn(&m).unwrap() {
-                    game.finish_round().unwrap();
-                    return self.value_model.evaluate(game, idx);
-                }
-            }
-        }
-    }
-}
-
 fn total_penalty(num_trashed: usize) -> i32 {
     // Prefix sums derived from `player_state::PENALTIES` ([-1, -1, -2, -2, -2, -3, -3]).
     const CUM_PENALTIES: [i32; 8] = [0, -1, -2, -4, -6, -8, -11, -14];
@@ -390,23 +353,25 @@ struct TTEntry {
     bound: Bound,
 }
 
-/// Adversarial within-round search agent using a [`ValueModel`] at round end.
+/// Adversarial within-round search agent using direct [`ValueModel`] evaluation.
 ///
 /// - In 2-player games, runs exact Negamax with Alpha-Beta pruning and a
 ///   within-round transposition table over `0.5 * (V(me) - V(opp))`.
 /// - In 3+ player games, runs Max^n search where every player maximizes their
 ///   own `ValueModel` value.
-/// - Supports a wider `root_branches` beam (with optional tactical start-token
-///   and opponent-blocking candidates) and deeper `two_player_plies` for 2p.
-/// - Beyond the ply horizon (when a round has not ended yet), finishes the
-///   round via a fast `GreedyAgent` rollout.
+/// - Ranks root moves directly with 1-ply `ValueModel` evaluation up to
+///   `root_branches`, and evaluates mid-round and round-end leaves directly
+///   with `ValueModel` (no rollouts).
+/// - At interior nodes, selects top `num_branches` moves via fast heuristic
+///   ordering or optional 2-stage prefilter + `ValueModel` reranking
+///   (`with_value_order_interior`), with optional tactical start-token and
+///   opponent-blocking candidates (`with_tactical_moves`).
 pub struct AdversarialSearchAgent {
     num_branches: usize,
     root_branches: usize,
     max_plies: usize,
     two_player_plies: usize,
     tactical_moves: bool,
-    direct_eval: bool,
     value_order_interior: bool,
     greedy: GreedyAgent,
     value_model: Box<dyn ValueModel>,
@@ -424,7 +389,6 @@ impl AdversarialSearchAgent {
             max_plies,
             two_player_plies: max_plies,
             tactical_moves: false,
-            direct_eval: false,
             value_order_interior: false,
             greedy: GreedyAgent::new(),
             value_model: Box::new(value_model),
@@ -446,15 +410,8 @@ impl AdversarialSearchAgent {
         self
     }
 
-    /// Evaluate mid-round leaves directly with `ValueModel` (no `GreedyAgent`
-    /// rollouts) and rank root moves directly with 1-ply `ValueModel`.
-    pub fn with_direct_eval(mut self, direct_eval: bool) -> Self {
-        self.direct_eval = direct_eval;
-        self
-    }
-
-    /// Also use direct 1-ply `ValueModel` ordering at interior nodes (making
-    /// search 100% `GreedyAgent`-free when combined with `direct_eval`).
+    /// Rerank interior-node candidate moves with 1-ply `ValueModel` evaluation
+    /// (after a fast heuristic + tactical prefilter).
     pub fn with_value_order_interior(
         mut self,
         value_order_interior: bool,
@@ -598,16 +555,6 @@ impl AdversarialSearchAgent {
         }
     }
 
-    fn finish_via_rollout(&self, game: &mut GameState) {
-        loop {
-            let m = self.greedy.choose_action(game);
-            if game.take_turn(&m).unwrap() {
-                game.finish_round().unwrap();
-                return;
-            }
-        }
-    }
-
     fn eval_two_player(&self, game: &GameState, perspective: usize) -> f64 {
         let vals = self.value_model.evaluate_all(game);
         0.5 * (vals[perspective] - vals[1 - perspective])
@@ -623,12 +570,7 @@ impl AdversarialSearchAgent {
     ) -> f64 {
         let curr = game.curr_player_idx;
         if plies == 0 {
-            if self.direct_eval {
-                return self.eval_two_player(game, curr);
-            }
-            let mut ng = game.clone();
-            self.finish_via_rollout(&mut ng);
-            return self.eval_two_player(&ng, curr);
+            return self.eval_two_player(game, curr);
         }
         let alpha_orig = alpha;
         let key = game.two_player_round_key();
@@ -694,12 +636,7 @@ impl AdversarialSearchAgent {
     fn maxn(&self, game: &GameState, plies: usize) -> [f64; 4] {
         let curr = game.curr_player_idx;
         if plies == 0 {
-            if self.direct_eval {
-                return self.value_model.evaluate_all(game);
-            }
-            let mut ng = game.clone();
-            self.finish_via_rollout(&mut ng);
-            return self.value_model.evaluate_all(&ng);
+            return self.value_model.evaluate_all(game);
         }
         let moves = self.interior_moves(game);
         let mut best_vec: Option<[f64; 4]> = None;
@@ -722,15 +659,7 @@ impl AdversarialSearchAgent {
 impl Agent for AdversarialSearchAgent {
     fn choose_action(&self, game: &GameState) -> Move {
         let curr = game.curr_player_idx;
-        let moves = if self.direct_eval {
-            self.value_ordered_moves(game, self.root_branches, None)
-        } else {
-            self.ordered_candidate_moves(
-                game,
-                self.root_branches,
-                self.tactical_moves,
-            )
-        };
+        let moves = self.value_ordered_moves(game, self.root_branches, None);
         if game.players.len() == 2 {
             let mut tt = HashMap::new();
             let mut best_move = moves[0];
@@ -784,70 +713,6 @@ fn alpha_beta_matches_unpruned_minimax() {
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
-    let mut rng = ChaCha8Rng::from_seed([99; 32]);
-    let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
-    gs.start_round();
-    let agent = AdversarialSearchAgent::new(4, 4, LinearValueModel::default());
-
-    let mut tt = HashMap::new();
-    let ab_val =
-        agent.negamax(&gs, 4, f64::NEG_INFINITY, f64::INFINITY, &mut tt);
-    // Unpruned reference minimax (no pruning, no TT).
-    fn unpruned(
-        a: &AdversarialSearchAgent,
-        g: &GameState,
-        plies: usize,
-    ) -> f64 {
-        let curr = g.curr_player_idx;
-        if plies == 0 {
-            let mut ng = g.clone();
-            a.finish_via_rollout(&mut ng);
-            return a.eval_two_player(&ng, curr);
-        }
-        a.ordered_candidate_moves(g, a.num_branches, false)
-            .into_iter()
-            .map(|m| {
-                let mut ng = g.clone();
-                if ng.take_turn(&m).unwrap() {
-                    ng.finish_round().unwrap();
-                    a.eval_two_player(&ng, curr)
-                } else {
-                    -unpruned(a, &ng, plies - 1)
-                }
-            })
-            .max_by(f64::total_cmp)
-            .unwrap()
-    }
-    let ref_val = unpruned(&agent, &gs, 4);
-    assert!((ab_val - ref_val).abs() < 1e-12, "{ab_val} vs {ref_val}");
-}
-
-#[test]
-fn adversarial_search_plays_2p_and_4p_rounds() {
-    use rand::SeedableRng;
-    use rand_chacha::ChaCha8Rng;
-
-    for names in [&["A", "B"][..], &["A", "B", "C", "D"][..]] {
-        let mut rng = ChaCha8Rng::from_seed([101; 32]);
-        let mut gs = GameState::new(names, &mut rng).unwrap();
-        let agent =
-            AdversarialSearchAgent::new(4, 2, LinearValueModel::default());
-        gs.start_round();
-        loop {
-            let m = agent.choose_action(&gs);
-            if gs.take_turn(&m).unwrap() {
-                break;
-            }
-        }
-        gs.finish_round().unwrap();
-    }
-}
-
-#[test]
-fn alpha_beta_matches_unpruned_minimax_direct_eval() {
-    use rand::SeedableRng;
-    use rand_chacha::ChaCha8Rng;
-
     let mut rng = ChaCha8Rng::from_seed([77; 32]);
     let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
     gs.start_round();
@@ -855,7 +720,6 @@ fn alpha_beta_matches_unpruned_minimax_direct_eval() {
     for value_order in [false, true] {
         let agent =
             AdversarialSearchAgent::new(4, 3, LinearValueModel::default())
-                .with_direct_eval(true)
                 .with_value_order_interior(value_order);
         let mut tt = HashMap::new();
         let ab_val =
@@ -893,7 +757,7 @@ fn alpha_beta_matches_unpruned_minimax_direct_eval() {
 }
 
 #[test]
-fn direct_eval_plays_2p_and_4p_rounds() {
+fn adversarial_search_plays_2p_and_4p_rounds() {
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
@@ -903,7 +767,6 @@ fn direct_eval_plays_2p_and_4p_rounds() {
             let mut gs = GameState::new(names, &mut rng).unwrap();
             let agent =
                 AdversarialSearchAgent::new(4, 2, LinearValueModel::default())
-                    .with_direct_eval(true)
                     .with_value_order_interior(value_order);
             gs.start_round();
             loop {
@@ -944,4 +807,24 @@ fn greedy_trash_move_preserves_completed_row_score() {
     let (trash_score, _) = agent.score_move(&gs, &ctx, &trash_mv, 1);
     // Expected: 3 completed-row points minus 1 trash penalty = 2.
     assert_eq!(trash_score, 2);
+}
+
+#[test]
+fn all_seven_tiers_construct_and_choose_valid_moves() {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    let mut rng = ChaCha8Rng::from_seed([55; 32]);
+    let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
+    gs.start_round();
+    let max_lvl = (NUM_AGENT_TIERS - 1) as u8;
+    for lvl in 0..=max_lvl {
+        let agent = create_agent(AiLevel::new(lvl, max_lvl));
+        let mv = agent.choose_action(&gs);
+        let mut ng = gs.clone();
+        assert!(
+            ng.take_turn(&mv).is_ok(),
+            "tier {lvl} produced invalid move"
+        );
+    }
 }

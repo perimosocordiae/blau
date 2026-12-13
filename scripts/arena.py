@@ -2,7 +2,7 @@
 """Long-running, resumable model arena for Blau value models.
 
 Maintains a league of evolving contenders, fixed reference anchors (with
-anchor_l2 pinned at Elo 1500 to prevent rating drift), and a hall of fame of
+anchor_l0 pinned at Elo 1500 to prevent rating drift), and a hall of fame of
 top historical checkpoints. Each generation:
   1. Plays parallel 2/3/4-player arena matches across all CPU cores, collecting
      Elo results and non-terminal (features, final_margin) training samples.
@@ -55,7 +55,7 @@ from train_value_model import (
 
 jax.config.update("jax_enable_x64", True)
 
-PINNED_ANCHOR_ID = "anchor_l2"
+PINNED_ANCHOR_ID = "anchor_l0"
 PINNED_ELO = 1500.0
 
 
@@ -190,28 +190,27 @@ def adapt_spec_to_current_features(spec_json: str) -> str:
     return spec_json
 
 
-def build_anchors(
-    num_branches: int = 6,
-    max_depth: int = 1,
-    search_plies: int | None = None,
-) -> dict[str, BlauAgent]:
+def build_anchors() -> dict[str, BlauAgent]:
     anchors = {
         "anchor_l0": BlauAgent(0),
-        "anchor_l1": BlauAgent(1),
         "anchor_l2": BlauAgent(2),
-        "anchor_l3": BlauAgent(3),
+        "anchor_l4": BlauAgent(4),
+        "anchor_l6": BlauAgent(6),
     }
     winner_path = (
         Path(__file__).resolve().parent.parent / "models" / "arena_winner.json"
     )
     if winner_path.exists():
         adapted = adapt_spec_to_current_features(winner_path.read_text())
-        anchors["anchor_prev_rollout"] = make_agent(adapted, 6, 1)
-        if search_plies is not None:
-            # Keep previous champion anchored on its original rollout-based adversarial search.
-            anchors["anchor_prev_adv"] = make_agent(
-                adapted, 4, 0, search_plies=3, tactical_moves=True
-            )
+        anchors["anchor_prev_winner"] = make_agent(
+            adapted,
+            num_branches=4,
+            search_plies=3,
+            root_branches=8,
+            two_player_plies=5,
+            tactical_moves=True,
+            value_order_interior=True,
+        )
     return anchors
 
 
@@ -358,9 +357,7 @@ def run_arena(args) -> None:
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
-    anchors = build_anchors(
-        args.num_branches, args.max_depth, args.search_plies
-    )
+    anchors = build_anchors()
     anchor_ids = list(anchors.keys())
 
     if state_file.exists():
@@ -413,13 +410,11 @@ def run_arena(args) -> None:
     def make_contender_agent(spec_json: str) -> BlauAgent:
         return make_agent(
             spec_json,
-            args.num_branches,
-            args.max_depth,
+            num_branches=args.num_branches,
             search_plies=args.search_plies,
             root_branches=args.root_branches,
             two_player_plies=args.two_player_plies,
             tactical_moves=args.tactical_moves,
-            direct_eval=args.direct_eval,
             value_order_interior=args.value_order_interior,
         )
 
@@ -448,11 +443,10 @@ def run_arena(args) -> None:
         seed_matchups = []
         base_weights = {
             "anchor_l0": 0.05,
-            "anchor_l1": 0.05,
             "anchor_l2": 0.15,
-            "anchor_l3": 0.15,
-            "anchor_prev_rollout": 0.25,
-            "anchor_prev_adv": 0.35,
+            "anchor_l4": 0.20,
+            "anchor_l6": 0.30,
+            "anchor_prev_winner": 0.30,
         }
         probs = np.array([base_weights.get(aid, 0.1) for aid in anchor_ids])
         probs /= probs.sum()
@@ -464,7 +458,7 @@ def run_arena(args) -> None:
             seed_matchups,
             collect_features=True,
             num_threads=args.num_threads,
-            collect_mid_round=args.direct_eval,
+            collect_mid_round=True,
         )
         replay_x = np.asarray(feats, dtype=np.float64)
         replay_y = np.asarray(targets, dtype=np.float64)
@@ -531,12 +525,12 @@ def run_arena(args) -> None:
             agent_matchups,
             collect_features=True,
             num_threads=args.num_threads,
-            collect_mid_round=args.direct_eval,
+            collect_mid_round=True,
         )
         t_play = time.perf_counter() - t_play0
         total_games += len(seat_ids)
 
-        # 3. Update Elo ratings from arena matches and pin anchor_l2 at 1500.
+        # 3. Update Elo ratings from arena matches and pin PINNED_ANCHOR_ID at 1500.
         for seats, game_margins in zip(seat_ids, margins):
             cur = [elos[aid] for aid in seats]
             deltas = update_elos(cur, game_margins, args.elo_k)
@@ -702,7 +696,7 @@ def plot_history(
 
     smooth_label = f", {window}-gen rolling mean" if window > 1 else ""
     ax_elo.set_title(
-        f"Arena Elo Progress (anchor_l2 = 1500{smooth_label})"
+        f"Arena Elo Progress ({PINNED_ANCHOR_ID} = 1500{smooth_label})"
     )
     ax_elo.set_xlabel("Generation")
     ax_elo.set_ylabel("Elo Rating")
@@ -757,26 +751,20 @@ def main() -> None:
     p_run.add_argument("--max_replay_samples", type=int, default=200_000)
     p_run.add_argument("--hof_size", type=int, default=6)
     p_run.add_argument("--elo_k", type=float, default=8.0)
-    p_run.add_argument("--num_branches", type=int, default=6)
-    p_run.add_argument("--max_depth", type=int, default=1)
+    p_run.add_argument("--num_branches", type=int, default=4)
     p_run.add_argument(
         "--search_plies",
         type=int,
-        default=None,
-        help="Enable adversarial search (2p Alpha-Beta / 3-4p Max^n) with this many plies",
+        default=3,
+        help="Adversarial search plies for 3-4p Max^n (and 2p unless --two_player_plies is set)",
     )
-    p_run.add_argument("--root_branches", type=int, default=None)
-    p_run.add_argument("--two_player_plies", type=int, default=None)
+    p_run.add_argument("--root_branches", type=int, default=8)
+    p_run.add_argument("--two_player_plies", type=int, default=5)
     p_run.add_argument("--tactical_moves", action="store_true")
-    p_run.add_argument(
-        "--direct_eval",
-        action="store_true",
-        help="Evaluate mid-round leaves directly with ValueModel (no Greedy rollouts) and train on mid-round states",
-    )
     p_run.add_argument(
         "--value_order_interior",
         action="store_true",
-        help="Also rank interior-node moves directly with ValueModel (100%% Greedy-free)",
+        help="Rerank interior-node moves with 1-ply ValueModel after heuristic prefiltering",
     )
     p_run.add_argument("--num_threads", type=int, default=None)
     p_run.add_argument("--save_replay_every", type=int, default=5)

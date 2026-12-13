@@ -4,6 +4,7 @@ use crate::player_state::{
     PENALTIES, PlayerState, all_bonuses, played_column, score_tile,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
 
 /// Evaluates a `GameState` (typically at the end of a round, after
 /// `GameState::finish_round`) from the perspective of player `my_idx`.
@@ -31,9 +32,32 @@ impl ValueModel for Box<dyn ValueModel> {
     }
 }
 
+impl ValueModel for Arc<dyn ValueModel> {
+    fn evaluate(&self, game: &GameState, my_idx: usize) -> f64 {
+        (**self).evaluate(game, my_idx)
+    }
+
+    fn evaluate_all(&self, game: &GameState) -> [f64; 4] {
+        (**self).evaluate_all(game)
+    }
+}
+
+static DEFAULT_TRAINED_MODEL: OnceLock<Arc<dyn ValueModel>> = OnceLock::new();
+
+/// Returns the embedded trained value model (`models/arena_winner.json`),
+/// parsed once on first use and shared across agents via `Arc`.
+pub fn default_trained_model() -> Arc<dyn ValueModel> {
+    Arc::clone(DEFAULT_TRAINED_MODEL.get_or_init(|| {
+        let spec: ValueModelSpec =
+            serde_json::from_str(include_str!("../models/arena_winner.json"))
+                .expect("embedded models/arena_winner.json must be valid JSON");
+        Arc::from(spec.build().expect(
+            "embedded models/arena_winner.json must match NUM_FEATURES",
+        ))
+    }))
+}
+
 /// Baseline value model: player's score plus projected end-of-game bonuses.
-///
-/// Matches the original `RoundPlanningAgent` evaluation heuristic.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScoreValueModel;
 

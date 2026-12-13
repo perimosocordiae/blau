@@ -30,24 +30,20 @@ PLAYER_COUNTS = (2, 3, 4)
 
 def make_agent(
     spec_json: str,
-    num_branches: int,
-    max_depth: int,
-    search_plies: int | None = None,
+    num_branches: int = 4,
+    search_plies: int = 3,
     root_branches: int | None = None,
     two_player_plies: int | None = None,
     tactical_moves: bool = False,
-    direct_eval: bool = False,
     value_order_interior: bool = False,
 ) -> BlauAgent:
     return BlauAgent.from_model_json(
         spec_json,
         num_branches=num_branches,
-        max_depth=max_depth,
         search_plies=search_plies,
         root_branches=root_branches,
         two_player_plies=two_player_plies,
         tactical_moves=tactical_moves,
-        direct_eval=direct_eval,
         value_order_interior=value_order_interior,
     )
 
@@ -73,7 +69,7 @@ def collect_games(
         matchups.append(agents)
 
     _, _, features_list, targets_list = play_matchups(
-        matchups, collect_features=True
+        matchups, collect_features=True, collect_mid_round=True
     )
     x = np.asarray(features_list, dtype=np.float64)
     y = np.asarray(targets_list, dtype=np.float64)
@@ -313,18 +309,18 @@ def main() -> None:
     ap.add_argument("--batch_size", type=int, default=128)
     ap.add_argument("--lr", type=float, default=2e-2)
     ap.add_argument("--weight_decay", type=float, default=1e-4)
-    ap.add_argument("--num_branches", type=int, default=6)
+    ap.add_argument("--num_branches", type=int, default=4)
     ap.add_argument(
-        "--collect_depth",
+        "--collect_plies",
         type=int,
-        default=0,
-        help="Search depth during self-play data collection (0 is faster)",
+        default=2,
+        help="Search plies during self-play data collection (smaller is faster)",
     )
     ap.add_argument(
-        "--eval_depth",
+        "--eval_plies",
         type=int,
-        default=1,
-        help="Search depth during gating evaluation",
+        default=3,
+        help="Search plies during gating evaluation",
     )
     ap.add_argument("--resume", type=Path, default=None)
     ap.add_argument("--output", type=Path, required=True)
@@ -344,10 +340,10 @@ def main() -> None:
         champion_json = json.dumps({"type": "score"})
 
     champion_collect = make_agent(
-        champion_json, args.num_branches, args.collect_depth
+        champion_json, args.num_branches, args.collect_plies
     )
     champion_eval = make_agent(
-        champion_json, args.num_branches, args.eval_depth
+        champion_json, args.num_branches, args.eval_plies
     )
     # Seed opponent pool with baseline levels for diversity.
     base_opponents = [BlauAgent(0), BlauAgent(1), BlauAgent(2)]
@@ -388,7 +384,7 @@ def main() -> None:
         t_train = time.perf_counter() - t1
 
         candidate_eval = make_agent(
-            candidate_json, args.num_branches, args.eval_depth
+            candidate_json, args.num_branches, args.eval_plies
         )
         t2 = time.perf_counter()
         eval_margin, eval_win_rate = evaluate_head_to_head(
@@ -401,7 +397,7 @@ def main() -> None:
             past_champions.append(champion_collect)
             champion_json = candidate_json
             champion_collect = make_agent(
-                champion_json, args.num_branches, args.collect_depth
+                champion_json, args.num_branches, args.collect_plies
             )
             champion_eval = candidate_eval
             args.output.write_text(champion_json + "\n")

@@ -21,34 +21,29 @@ def main():
     ap.add_argument("--test_level", type=int, default=2)
     ap.add_argument("--base_model", type=Path, default=None)
     ap.add_argument("--test_model", type=Path, default=None)
-    ap.add_argument("--num_branches", type=int, default=6)
-    ap.add_argument("--max_depth", type=int, default=1)
-    ap.add_argument("--base_search_plies", type=int, default=None)
-    ap.add_argument("--test_search_plies", type=int, default=None)
+    ap.add_argument("--num_branches", type=int, default=4)
+    ap.add_argument("--base_search_plies", type=int, default=3)
+    ap.add_argument("--test_search_plies", type=int, default=3)
     ap.add_argument("--root_branches", type=int, default=None)
     ap.add_argument("--two_player_plies", type=int, default=None)
     ap.add_argument("--tactical_moves", action="store_true")
-    ap.add_argument("--test_direct_eval", action="store_true")
     ap.add_argument("--test_value_order_interior", action="store_true")
     args = ap.parse_args()
 
     def make_agent(
         level: int,
         model_path: Path | None,
-        search_plies: int | None,
-        direct_eval: bool = False,
+        search_plies: int,
         value_order_interior: bool = False,
     ) -> BlauAgent:
         if model_path is not None:
             return BlauAgent.from_model_json(
                 model_path.read_text(),
                 num_branches=args.num_branches,
-                max_depth=args.max_depth,
                 search_plies=search_plies,
                 root_branches=args.root_branches,
                 two_player_plies=args.two_player_plies,
                 tactical_moves=args.tactical_moves,
-                direct_eval=direct_eval,
                 value_order_interior=value_order_interior,
             )
         return BlauAgent(level)
@@ -58,7 +53,6 @@ def main():
             args.test_level,
             args.test_model,
             args.test_search_plies,
-            direct_eval=args.test_direct_eval,
             value_order_interior=args.test_value_order_interior,
         )
     ] + [
