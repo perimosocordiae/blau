@@ -208,6 +208,104 @@ pub enum Feature {
 /// Number of features produced by [`extract_features`].
 pub const NUM_FEATURES: usize = Feature::MyRemainingWorkingCap as usize + 1;
 
+/// Length of the lossless raw state encoding produced by [`extract_raw_state`]:
+/// - 4 player slots (rotated cyclically so `my_idx` is slot 0) × 60 floats:
+///   `[present, wall(25), working_rows(5 × (color_onehot(5) + fill)), floor/7, score/100, is_start, is_curr_turn]`
+/// - 9 canonically-sorted factories × 5 color counts (`/ 4.0`) = 45 floats
+/// - center: 5 color counts (`/ 10.0`) + start token flag = 6 floats
+/// - public tile memory: bag color counts (`/ 20.0`, 5) + box-lid color counts (`/ 20.0`, 5) = 10 floats
+/// - global metadata: `round_number / 6.0`, `num_players / 4.0` = 2 floats
+pub const RAW_PLAYER_DIM: usize = 60;
+pub const RAW_STATE_DIM: usize = 4 * RAW_PLAYER_DIM + 9 * 5 + 6 + 10 + 2;
+pub const HYBRID_STATE_DIM: usize = RAW_STATE_DIM + NUM_FEATURES;
+
+/// Lossless, zero-feature-engineering state encoding from `my_idx`'s
+/// perspective for "Bitter Lesson" neural architecture experiments.
+pub fn extract_raw_state(
+    game: &GameState,
+    my_idx: usize,
+) -> [f32; RAW_STATE_DIM] {
+    let mut out = [0.0f32; RAW_STATE_DIM];
+    let n = game.players.len();
+    let (factories, center_counts, bag, lid) = game.raw_table_and_bags();
+    let has_table_tiles = factories[0] != [0; 5] || center_counts != [0; 5];
+    let start_taken = !game.is_start_token_available();
+
+    for slot in 0..n.min(4) {
+        let p_idx = (my_idx + slot) % n;
+        let p = &game.players[p_idx];
+        let base = slot * RAW_PLAYER_DIM;
+        let mut cursor = base;
+        out[cursor] = 1.0; // present
+        cursor += 1;
+
+        for row in &p.played_tiles {
+            for &played in row {
+                out[cursor] = if played { 1.0 } else { 0.0 };
+                cursor += 1;
+            }
+        }
+        for r in 0..5 {
+            let cnt = p.working_count[r];
+            let col = p.working_color[r];
+            if cnt > 0 && col.is_movable() {
+                out[cursor + col as usize] = 1.0;
+                out[cursor + 5] = cnt as f32 / (r + 1) as f32;
+            }
+            cursor += 6;
+        }
+        out[cursor] = p.trashed_tiles.len().min(7) as f32 / 7.0;
+        cursor += 1;
+        out[cursor] = p.score() as f32 / 100.0;
+        cursor += 1;
+        out[cursor] = if !game.is_finished()
+            && (!has_table_tiles || start_taken)
+            && game.start_player_idx() == p_idx
+        {
+            1.0
+        } else {
+            0.0
+        };
+        cursor += 1;
+        out[cursor] = if has_table_tiles && game.curr_player_idx == p_idx {
+            1.0
+        } else {
+            0.0
+        };
+    }
+
+    let mut cursor = 4 * RAW_PLAYER_DIM;
+    for f in &factories {
+        for &c in f {
+            out[cursor] = c as f32 / 4.0;
+            cursor += 1;
+        }
+    }
+    for &c in &center_counts {
+        out[cursor] = c as f32 / 10.0;
+        cursor += 1;
+    }
+    out[cursor] = if has_table_tiles && game.is_start_token_available() {
+        1.0
+    } else {
+        0.0
+    };
+    cursor += 1;
+    for &c in &bag {
+        out[cursor] = c as f32 / 20.0;
+        cursor += 1;
+    }
+    for &c in &lid {
+        out[cursor] = c as f32 / 20.0;
+        cursor += 1;
+    }
+    out[cursor] = game.round_number() as f32 / 6.0;
+    cursor += 1;
+    out[cursor] = n as f32 / 4.0;
+    debug_assert_eq!(cursor + 1, RAW_STATE_DIM);
+    out
+}
+
 /// Human-readable names corresponding to each [`Feature`] index.
 pub const FEATURE_NAMES: [&str; NUM_FEATURES] = [
     "projected_score",
@@ -978,7 +1076,16 @@ impl MlpValueModel {
         if layers.is_empty() {
             return Err("MLP requires at least one layer.".to_string());
         }
-        let mut expected_in = NUM_FEATURES;
+        let first_in = layers[0].in_dim;
+        if first_in != NUM_FEATURES
+            && first_in != RAW_STATE_DIM
+            && first_in != HYBRID_STATE_DIM
+        {
+            return Err(format!(
+                "Layer 0 expected input dim {NUM_FEATURES}, {RAW_STATE_DIM}, or {HYBRID_STATE_DIM}, got {first_in}."
+            ));
+        }
+        let mut expected_in = first_in;
         for (idx, layer) in layers.iter().enumerate() {
             if layer.in_dim != expected_in {
                 return Err(format!(
@@ -1003,21 +1110,21 @@ impl MlpValueModel {
 }
 
 impl MlpValueModel {
-    fn eval_features(&self, features: &[f64; NUM_FEATURES]) -> f64 {
-        const STACK_CAP: usize = 128;
+    fn eval_slice(&self, input: &[f64]) -> f64 {
+        const STACK_CAP: usize = 384;
         let max_dim = self
             .layers
             .iter()
             .map(|l| l.out_dim())
             .max()
             .unwrap_or(1)
-            .max(NUM_FEATURES);
+            .max(input.len());
         let last = self.layers.len() - 1;
         if max_dim <= STACK_CAP {
             let mut buf_a = [0.0; STACK_CAP];
             let mut buf_b = [0.0; STACK_CAP];
-            buf_a[..NUM_FEATURES].copy_from_slice(features);
-            let mut cur_len = NUM_FEATURES;
+            buf_a[..input.len()].copy_from_slice(input);
+            let mut cur_len = input.len();
             let mut use_a = true;
             for (idx, layer) in self.layers.iter().enumerate() {
                 let out_dim = layer.out_dim();
@@ -1039,7 +1146,7 @@ impl MlpValueModel {
             }
             if use_a { buf_a[0] } else { buf_b[0] }
         } else {
-            let mut cur = features.to_vec();
+            let mut cur = input.to_vec();
             for (idx, layer) in self.layers.iter().enumerate() {
                 let mut next = vec![0.0; layer.out_dim()];
                 layer.forward_into(&cur, &mut next, idx < last);
@@ -1048,6 +1155,28 @@ impl MlpValueModel {
             cur[0]
         }
     }
+
+    fn eval_raw(&self, game: &GameState, my_idx: usize) -> f64 {
+        let raw = extract_raw_state(game, my_idx);
+        let input = raw.map(f64::from);
+        self.eval_slice(&input)
+    }
+
+    fn eval_hybrid(
+        &self,
+        game: &GameState,
+        ctx: &SharedEvalContext,
+        my_idx: usize,
+    ) -> f64 {
+        let raw = extract_raw_state(game, my_idx);
+        let feat = extract_features_with_ctx(game, ctx, my_idx);
+        let mut input = [0.0f64; HYBRID_STATE_DIM];
+        for (dst, &v) in input[..RAW_STATE_DIM].iter_mut().zip(&raw) {
+            *dst = f64::from(v);
+        }
+        input[RAW_STATE_DIM..].copy_from_slice(&feat);
+        self.eval_slice(&input)
+    }
 }
 
 impl ValueModel for MlpValueModel {
@@ -1055,8 +1184,17 @@ impl ValueModel for MlpValueModel {
         if game.is_finished() {
             return terminal_margin(game, my_idx);
         }
-        let features = extract_features(game, my_idx);
-        self.eval_features(&features)
+        match self.layers[0].in_dim {
+            RAW_STATE_DIM => self.eval_raw(game, my_idx),
+            HYBRID_STATE_DIM => {
+                let ctx = SharedEvalContext::new(game);
+                self.eval_hybrid(game, &ctx, my_idx)
+            }
+            _ => {
+                let features = extract_features(game, my_idx);
+                self.eval_slice(&features)
+            }
+        }
     }
 
     fn evaluate_all(&self, game: &GameState) -> [f64; 4] {
@@ -1068,10 +1206,29 @@ impl ValueModel for MlpValueModel {
             }
             return out;
         }
-        let ctx = SharedEvalContext::new(game);
-        for (p, slot) in out.iter_mut().take(ctx.n_players).enumerate() {
-            let features = extract_features_with_ctx(game, &ctx, p);
-            *slot = self.eval_features(&features);
+        match self.layers[0].in_dim {
+            RAW_STATE_DIM => {
+                for (p, slot) in
+                    out.iter_mut().take(game.players.len()).enumerate()
+                {
+                    *slot = self.eval_raw(game, p);
+                }
+            }
+            HYBRID_STATE_DIM => {
+                let ctx = SharedEvalContext::new(game);
+                for (p, slot) in out.iter_mut().take(ctx.n_players).enumerate()
+                {
+                    *slot = self.eval_hybrid(game, &ctx, p);
+                }
+            }
+            _ => {
+                let ctx = SharedEvalContext::new(game);
+                for (p, slot) in out.iter_mut().take(ctx.n_players).enumerate()
+                {
+                    let features = extract_features_with_ctx(game, &ctx, p);
+                    *slot = self.eval_slice(&features);
+                }
+            }
         }
         out
     }
@@ -1291,5 +1448,34 @@ mod tests {
         for (p, &v) in mlp_all.iter().enumerate() {
             assert!((v - mlp.evaluate(&gs, p)).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn extract_raw_state_encodes_players_table_and_bags() {
+        let mut rng = ChaCha8Rng::from_seed([31; 32]);
+        let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
+        gs.start_round();
+        let raw0 = extract_raw_state(&gs, 0);
+        let raw1 = extract_raw_state(&gs, 1);
+        assert_eq!(raw0.len(), RAW_STATE_DIM);
+        // First 2 player slots present, slots 2 and 3 empty.
+        assert_eq!(raw0[0], 1.0);
+        assert_eq!(raw0[RAW_PLAYER_DIM], 1.0);
+        assert_eq!(raw0[2 * RAW_PLAYER_DIM], 0.0);
+        assert_eq!(raw0[3 * RAW_PLAYER_DIM], 0.0);
+        // Exactly one player has is_current_turn = 1.0; perspectives swap slots 0 and 1.
+        assert_eq!(raw0[59] + raw0[RAW_PLAYER_DIM + 59], 1.0);
+        assert_eq!(raw0[59], raw1[RAW_PLAYER_DIM + 59]);
+        // 5 factories * 4 tiles = 20 tiles on table -> sum of factory slots * 4 == 20.
+        let fac_tiles: f32 = raw0[4 * RAW_PLAYER_DIM..4 * RAW_PLAYER_DIM + 45]
+            .iter()
+            .sum::<f32>()
+            * 4.0;
+        assert!((fac_tiles - 20.0).abs() < 1e-5);
+        // 80 tiles left in bag -> sum of bag slots * 20 == 80.
+        let bag_start = 4 * RAW_PLAYER_DIM + 45 + 6;
+        let bag_tiles: f32 =
+            raw0[bag_start..bag_start + 5].iter().sum::<f32>() * 20.0;
+        assert!((bag_tiles - 80.0).abs() < 1e-5);
     }
 }

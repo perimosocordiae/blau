@@ -250,6 +250,37 @@ impl GameState {
         (counts, center, non_empty)
     }
 
+    /// Lossless raw table and public bag/box-lid color counts for neural
+    /// raw-state encoders. Non-empty factories are sorted descending
+    /// lexicographically so factory ordering is canonical.
+    pub fn raw_table_and_bags(
+        &self,
+    ) -> ([[u8; 5]; 9], [u8; 5], [u8; 5], [u8; 5]) {
+        let mut factories = [[0u8; 5]; 9];
+        let mut idx = 0;
+        for f in &self.factories {
+            if !f.is_empty() && idx < 9 {
+                factories[idx] = f.0;
+                idx += 1;
+            }
+        }
+        factories[..idx].sort_unstable_by(|a, b| b.cmp(a));
+
+        let mut bag = [0u8; 5];
+        for &c in &self.tile_bag {
+            if c.is_movable() {
+                bag[c as usize] += 1;
+            }
+        }
+        let mut lid = [0u8; 5];
+        for &c in &self.box_lid {
+            if c.is_movable() {
+                lid[c as usize] += 1;
+            }
+        }
+        (factories, self.center.counts, bag, lid)
+    }
+
     fn draw_tile(&mut self) -> Option<Color> {
         if self.tile_bag.is_empty() && !self.box_lid.is_empty() {
             self.tile_bag.append(&mut self.box_lid);

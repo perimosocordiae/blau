@@ -1,4 +1,5 @@
 FEATURE_NAMES: list[str]
+RAW_STATE_DIM: int
 
 
 class BlauMove:
@@ -48,3 +49,19 @@ def play_matchups(
     num_threads: int | None = None,
     collect_mid_round: bool = False,
 ) -> tuple[list[list[int]], list[list[float]], list[list[float]], list[float]]: ...
+
+
+def collect_paired_dataset(
+    matchups: list[list[BlauAgent]],
+    num_threads: int | None = None,
+) -> tuple[
+    list[int],
+    list[int],
+    list[int],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+]: ...
