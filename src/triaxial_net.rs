@@ -11,6 +11,7 @@
 //! - `margins`: predicted terminal score margin for each active player `0..n`
 
 use crate::game_state::{ACTION_SPACE, GameState};
+use crate::player_move::Move;
 use crate::value_model::{RAW_PLAYER_DIM, RAW_STATE_DIM, extract_raw_state};
 use serde::{Deserialize, Serialize};
 
@@ -32,11 +33,329 @@ const COLOR_COL: [[usize; 5]; 5] = [
     [4, 0, 1, 2, 3],
 ];
 
-#[inline]
+/// Fast branchless minimax rational `tanh(x)` (Eigen `ptanh_float`, `[13/12]`
+/// Padé). Max abs error `< 3.6e-7` across all `f32`, zero libm calls, fully
+/// SIMD-vectorizable.
+#[inline(always)]
+fn fast_tanh(x: f32) -> f32 {
+    let xc = x.clamp(-9.0, 9.0);
+    let x2 = xc * xc;
+    let p = -2.760_768_5e-16_f32;
+    let p = p.mul_add(x2, 2.000_188e-13);
+    let p = p.mul_add(x2, -8.604_672e-11);
+    let p = p.mul_add(x2, 5.122_297e-8);
+    let p = p.mul_add(x2, 1.485_722_4e-5);
+    let p = p.mul_add(x2, 6.372_619e-4);
+    let p = p.mul_add(x2, 4.893_524_6e-3);
+    let p = p * xc;
+
+    let q = 1.198_258_4e-6_f32;
+    let q = q.mul_add(x2, 1.185_347_1e-4);
+    let q = q.mul_add(x2, 2.268_434_7e-3);
+    let q = q.mul_add(x2, 4.893_525_3e-3);
+    p / q
+}
+
+#[inline(always)]
 fn gelu(x: f32) -> f32 {
     // Exact match for JAX `jax.nn.gelu(x, approximate=True)`
     const SQRT_2_OVER_PI: f32 = 0.797_884_6;
-    0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x)).tanh())
+    0.5 * x * (1.0 + fast_tanh(SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x)))
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2_kernels {
+    use super::{COLOR_COL, gelu};
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn hsum256_ps(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm256_castps256_ps128(v);
+        let sum128 = _mm_add_ps(lo, hi);
+        let shuf = _mm_movehdup_ps(sum128);
+        let sums = _mm_add_ps(sum128, shuf);
+        let shuf2 = _mm_movehl_ps(shuf, sums);
+        _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+    }
+
+    /// 4-row-unrolled 8-wide AVX2+FMA matrix-vector multiply: `out = W * input + b`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn linear_forward(
+        w: &[f32],
+        b: &[f32],
+        in_dim: usize,
+        input: &[f32],
+        out: &mut [f32],
+    ) {
+        let out_dim = b.len();
+        assert_eq!(input.len(), in_dim);
+        assert_eq!(out.len(), out_dim);
+        assert_eq!(w.len(), out_dim * in_dim);
+
+        let w_ptr = w.as_ptr();
+        let x_ptr = input.as_ptr();
+        let b_ptr = b.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let chunks8 = in_dim & !7;
+
+        let mut r = 0usize;
+        while r + 4 <= out_dim {
+            let r0 = unsafe { w_ptr.add(r * in_dim) };
+            let r1 = unsafe { w_ptr.add((r + 1) * in_dim) };
+            let r2 = unsafe { w_ptr.add((r + 2) * in_dim) };
+            let r3 = unsafe { w_ptr.add((r + 3) * in_dim) };
+
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut a2 = _mm256_setzero_ps();
+            let mut a3 = _mm256_setzero_ps();
+
+            let mut j = 0usize;
+            while j < chunks8 {
+                let xv = unsafe { _mm256_loadu_ps(x_ptr.add(j)) };
+                a0 = _mm256_fmadd_ps(
+                    unsafe { _mm256_loadu_ps(r0.add(j)) },
+                    xv,
+                    a0,
+                );
+                a1 = _mm256_fmadd_ps(
+                    unsafe { _mm256_loadu_ps(r1.add(j)) },
+                    xv,
+                    a1,
+                );
+                a2 = _mm256_fmadd_ps(
+                    unsafe { _mm256_loadu_ps(r2.add(j)) },
+                    xv,
+                    a2,
+                );
+                a3 = _mm256_fmadd_ps(
+                    unsafe { _mm256_loadu_ps(r3.add(j)) },
+                    xv,
+                    a3,
+                );
+                j += 8;
+            }
+
+            let t01 = _mm256_hadd_ps(a0, a1);
+            let t23 = _mm256_hadd_ps(a2, a3);
+            let t0123 = _mm256_hadd_ps(t01, t23);
+            let mut sums4 = _mm_add_ps(
+                _mm256_castps256_ps128(t0123),
+                _mm256_extractf128_ps::<1>(t0123),
+            );
+            sums4 = _mm_add_ps(sums4, unsafe { _mm_loadu_ps(b_ptr.add(r)) });
+
+            if j < in_dim {
+                let mut tmp = [0.0f32; 4];
+                unsafe { _mm_storeu_ps(tmp.as_mut_ptr(), sums4) };
+                while j < in_dim {
+                    let xv = unsafe { *x_ptr.add(j) };
+                    tmp[0] = unsafe { *r0.add(j) }.mul_add(xv, tmp[0]);
+                    tmp[1] = unsafe { *r1.add(j) }.mul_add(xv, tmp[1]);
+                    tmp[2] = unsafe { *r2.add(j) }.mul_add(xv, tmp[2]);
+                    tmp[3] = unsafe { *r3.add(j) }.mul_add(xv, tmp[3]);
+                    j += 1;
+                }
+                unsafe {
+                    _mm_storeu_ps(out_ptr.add(r), _mm_loadu_ps(tmp.as_ptr()))
+                };
+            } else {
+                unsafe { _mm_storeu_ps(out_ptr.add(r), sums4) };
+            }
+            r += 4;
+        }
+
+        while r < out_dim {
+            let row = unsafe { w_ptr.add(r * in_dim) };
+            let mut a0 = _mm256_setzero_ps();
+            let mut j = 0usize;
+            while j < chunks8 {
+                let xv = unsafe { _mm256_loadu_ps(x_ptr.add(j)) };
+                a0 = _mm256_fmadd_ps(
+                    unsafe { _mm256_loadu_ps(row.add(j)) },
+                    xv,
+                    a0,
+                );
+                j += 8;
+            }
+            let mut sum = unsafe { hsum256_ps(a0) + *b_ptr.add(r) };
+            while j < in_dim {
+                sum = unsafe { (*row.add(j)).mul_add(*x_ptr.add(j), sum) };
+                j += 1;
+            }
+            unsafe { *out_ptr.add(r) = sum };
+            r += 1;
+        }
+    }
+
+    /// 8-wide AVX2+FMA in-place GELU using Eigen's `[13/12]` rational `tanh`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn gelu_inplace(buf: &mut [f32]) {
+        let half = _mm256_set1_ps(0.5);
+        let one = _mm256_set1_ps(1.0);
+        let c_sqrt = _mm256_set1_ps(0.797_884_6);
+        let c_cubic = _mm256_set1_ps(0.044_715);
+        let lo_clamp = _mm256_set1_ps(-9.0);
+        let hi_clamp = _mm256_set1_ps(9.0);
+
+        let a13 = _mm256_set1_ps(-2.760_768_5e-16);
+        let a11 = _mm256_set1_ps(2.000_188e-13);
+        let a9 = _mm256_set1_ps(-8.604_672e-11);
+        let a7 = _mm256_set1_ps(5.122_297e-8);
+        let a5 = _mm256_set1_ps(1.485_722_4e-5);
+        let a3 = _mm256_set1_ps(6.372_619e-4);
+        let a1 = _mm256_set1_ps(4.893_524_6e-3);
+
+        let b6 = _mm256_set1_ps(1.198_258_4e-6);
+        let b4 = _mm256_set1_ps(1.185_347_1e-4);
+        let b2 = _mm256_set1_ps(2.268_434_7e-3);
+        let b0 = _mm256_set1_ps(4.893_525_3e-3);
+
+        let len = buf.len();
+        let chunks8 = len & !7;
+        let ptr = buf.as_mut_ptr();
+        let mut i = 0usize;
+        while i < chunks8 {
+            let x = unsafe { _mm256_loadu_ps(ptr.add(i)) };
+            let x2_in = _mm256_mul_ps(x, x);
+            let inner = _mm256_mul_ps(
+                c_sqrt,
+                _mm256_fmadd_ps(_mm256_mul_ps(c_cubic, x2_in), x, x),
+            );
+            let xc = _mm256_min_ps(_mm256_max_ps(inner, lo_clamp), hi_clamp);
+            let x2 = _mm256_mul_ps(xc, xc);
+
+            let p = _mm256_fmadd_ps(a13, x2, a11);
+            let p = _mm256_fmadd_ps(p, x2, a9);
+            let p = _mm256_fmadd_ps(p, x2, a7);
+            let p = _mm256_fmadd_ps(p, x2, a5);
+            let p = _mm256_fmadd_ps(p, x2, a3);
+            let p = _mm256_fmadd_ps(p, x2, a1);
+            let p = _mm256_mul_ps(p, xc);
+
+            let q = _mm256_fmadd_ps(b6, x2, b4);
+            let q = _mm256_fmadd_ps(q, x2, b2);
+            let q = _mm256_fmadd_ps(q, x2, b0);
+
+            let th = _mm256_div_ps(p, q);
+            let y =
+                _mm256_mul_ps(_mm256_mul_ps(half, x), _mm256_add_ps(one, th));
+            unsafe { _mm256_storeu_ps(ptr.add(i), y) };
+            i += 8;
+        }
+        while i < len {
+            let v = unsafe { *ptr.add(i) };
+            unsafe { *ptr.add(i) = gelu(v) };
+            i += 1;
+        }
+    }
+
+    /// Register-tiled 2-YMM-per-cell AVX2+FMA tri-axial mixing for `d_cell == 16`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn triaxial_mix_16(
+        x_ln: &[f32],
+        row_mix: &[f32],
+        col_mix: &[f32],
+        clr_mix: &[f32],
+        r_msg: &mut [f32],
+        c_msg: &mut [f32],
+        d_msg: &mut [f32],
+    ) {
+        assert_eq!(x_ln.len(), 25 * 16);
+        assert_eq!(r_msg.len(), 25 * 16);
+        assert_eq!(c_msg.len(), 25 * 16);
+        assert_eq!(d_msg.len(), 25 * 16);
+        assert_eq!(row_mix.len(), 25);
+        assert_eq!(col_mix.len(), 25);
+        assert_eq!(clr_mix.len(), 25);
+
+        let xp = x_ln.as_ptr();
+        let rp = r_msg.as_mut_ptr();
+        let cp = c_msg.as_mut_ptr();
+        let dp = d_msg.as_mut_ptr();
+
+        // Row mixing: r_msg[i, k] = sum_j x_ln[i, j] * row_mix[j, k]
+        for i in 0..5 {
+            let mut lo = [_mm256_setzero_ps(); 5];
+            let mut hi = [_mm256_setzero_ps(); 5];
+            for j in 0..5 {
+                let x_off = (i * 5 + j) * 16;
+                let xlo = unsafe { _mm256_loadu_ps(xp.add(x_off)) };
+                let xhi = unsafe { _mm256_loadu_ps(xp.add(x_off + 8)) };
+                for k in 0..5 {
+                    let w = _mm256_set1_ps(row_mix[j * 5 + k]);
+                    lo[k] = _mm256_fmadd_ps(xlo, w, lo[k]);
+                    hi[k] = _mm256_fmadd_ps(xhi, w, hi[k]);
+                }
+            }
+            for k in 0..5 {
+                let dst_off = (i * 5 + k) * 16;
+                unsafe {
+                    _mm256_storeu_ps(rp.add(dst_off), lo[k]);
+                    _mm256_storeu_ps(rp.add(dst_off + 8), hi[k]);
+                }
+            }
+        }
+
+        // Col mixing: c_msg[k, j] = sum_i x_ln[i, j] * col_mix[i, k]
+        for j in 0..5 {
+            let mut lo = [_mm256_setzero_ps(); 5];
+            let mut hi = [_mm256_setzero_ps(); 5];
+            for i in 0..5 {
+                let x_off = (i * 5 + j) * 16;
+                let xlo = unsafe { _mm256_loadu_ps(xp.add(x_off)) };
+                let xhi = unsafe { _mm256_loadu_ps(xp.add(x_off + 8)) };
+                for k in 0..5 {
+                    let w = _mm256_set1_ps(col_mix[i * 5 + k]);
+                    lo[k] = _mm256_fmadd_ps(xlo, w, lo[k]);
+                    hi[k] = _mm256_fmadd_ps(xhi, w, hi[k]);
+                }
+            }
+            for k in 0..5 {
+                let dst_off = (k * 5 + j) * 16;
+                unsafe {
+                    _mm256_storeu_ps(cp.add(dst_off), lo[k]);
+                    _mm256_storeu_ps(cp.add(dst_off + 8), hi[k]);
+                }
+            }
+        }
+
+        // Color-diagonal mixing
+        for cols in &COLOR_COL {
+            let mut lo = [_mm256_setzero_ps(); 5];
+            let mut hi = [_mm256_setzero_ps(); 5];
+            for (r, &src_c) in cols.iter().enumerate() {
+                let x_off = (r * 5 + src_c) * 16;
+                let xlo = unsafe { _mm256_loadu_ps(xp.add(x_off)) };
+                let xhi = unsafe { _mm256_loadu_ps(xp.add(x_off + 8)) };
+                for q in 0..5 {
+                    let w = _mm256_set1_ps(clr_mix[r * 5 + q]);
+                    lo[q] = _mm256_fmadd_ps(xlo, w, lo[q]);
+                    hi[q] = _mm256_fmadd_ps(xhi, w, hi[q]);
+                }
+            }
+            for (q, &dst_c) in cols.iter().enumerate() {
+                let dst_off = (q * 5 + dst_c) * 16;
+                unsafe {
+                    _mm256_storeu_ps(dp.add(dst_off), lo[q]);
+                    _mm256_storeu_ps(dp.add(dst_off + 8), hi[q]);
+                }
+            }
+        }
+    }
+}
+
+/// Controls how much of the 300-action policy head is computed during a forward pass.
+#[derive(Clone, Copy)]
+pub enum PolicyMode<'a> {
+    /// Compute all 300 logits (for exact JAX parity & diagnostics).
+    Full,
+    /// Skip the policy head entirely (for round-end leaf evaluations in MCTS).
+    None,
+    /// Compute logits only for the provided deduplicated canonical legal actions.
+    LegalOnly(&'a [(usize, Move)]),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,13 +367,13 @@ pub struct LinearF32 {
 }
 
 impl LinearF32 {
-    #[inline]
+    #[inline(always)]
     pub fn out_dim(&self) -> usize {
         self.b.len()
     }
 
-    #[inline]
-    fn forward(&self, input: &[f32], out: &mut [f32]) {
+    #[inline(always)]
+    fn forward_scalar(&self, input: &[f32], out: &mut [f32]) {
         debug_assert_eq!(input.len(), self.in_dim);
         debug_assert_eq!(out.len(), self.out_dim());
         debug_assert_eq!(self.w.len(), self.out_dim() * self.in_dim);
@@ -66,15 +385,49 @@ impl LinearF32 {
         {
             let mut sum = bias;
             for (&wij, &xj) in row.iter().zip(input) {
-                sum += wij * xj;
+                sum = wij.mul_add(xj, sum);
             }
             *dst = sum;
         }
     }
 
-    #[inline]
-    fn forward_gelu(&self, input: &[f32], out: &mut [f32]) {
-        self.forward(input, out);
+    #[inline(always)]
+    fn forward_impl<const USE_AVX2: bool>(
+        &self,
+        input: &[f32],
+        out: &mut [f32],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if USE_AVX2 {
+            // SAFETY: `USE_AVX2` is only `true` inside `evaluate_raw_avx2`,
+            // which is gated by `is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")`.
+            unsafe {
+                avx2_kernels::linear_forward(
+                    &self.w,
+                    &self.b,
+                    self.in_dim,
+                    input,
+                    out,
+                );
+            }
+            return;
+        }
+        self.forward_scalar(input, out);
+    }
+
+    #[inline(always)]
+    fn forward_gelu_impl<const USE_AVX2: bool>(
+        &self,
+        input: &[f32],
+        out: &mut [f32],
+    ) {
+        self.forward_impl::<USE_AVX2>(input, out);
+        #[cfg(target_arch = "x86_64")]
+        if USE_AVX2 {
+            // SAFETY: gated by AVX2+FMA dispatch.
+            unsafe { avx2_kernels::gelu_inplace(out) };
+            return;
+        }
         for v in out.iter_mut() {
             *v = gelu(*v);
         }
@@ -88,7 +441,7 @@ pub struct LayerNormF32 {
 }
 
 impl LayerNormF32 {
-    #[inline]
+    #[inline(always)]
     fn forward(&self, input: &[f32], out: &mut [f32]) {
         let d = self.g.len();
         debug_assert_eq!(input.len(), d);
@@ -343,8 +696,19 @@ impl TriAxialNet {
         game: &GameState,
         scratch: &mut TriAxialScratch,
     ) -> PolicyValueOutput {
+        self.evaluate_game_with_policy_mode(game, scratch, PolicyMode::Full)
+    }
+
+    /// Evaluates a `GameState` reusing `scratch`, optionally skipping or
+    /// restricting the policy head via [`PolicyMode`].
+    pub fn evaluate_game_with_policy_mode(
+        &self,
+        game: &GameState,
+        scratch: &mut TriAxialScratch,
+        policy_mode: PolicyMode<'_>,
+    ) -> PolicyValueOutput {
         let raw = extract_raw_state(game, game.curr_player_idx);
-        self.evaluate_raw_with_scratch(&raw, scratch)
+        self.evaluate_raw_with_policy_mode(&raw, scratch, policy_mode)
     }
 
     /// Evaluates a raw 303-float state vector (with active player in slot 0).
@@ -361,6 +725,45 @@ impl TriAxialNet {
         &self,
         x_raw: &[f32; RAW_STATE_DIM],
         s: &mut TriAxialScratch,
+    ) -> PolicyValueOutput {
+        self.evaluate_raw_with_policy_mode(x_raw, s, PolicyMode::Full)
+    }
+
+    /// Evaluates a raw 303-float state vector reusing `scratch` with the given
+    /// [`PolicyMode`], automatically dispatching to AVX2+FMA when supported.
+    pub fn evaluate_raw_with_policy_mode(
+        &self,
+        x_raw: &[f32; RAW_STATE_DIM],
+        s: &mut TriAxialScratch,
+        policy_mode: PolicyMode<'_>,
+    ) -> PolicyValueOutput {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: feature support checked immediately above.
+            return unsafe { self.evaluate_raw_avx2(x_raw, s, policy_mode) };
+        }
+        self.evaluate_raw_core::<false>(x_raw, s, policy_mode)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn evaluate_raw_avx2(
+        &self,
+        x_raw: &[f32; RAW_STATE_DIM],
+        s: &mut TriAxialScratch,
+        policy_mode: PolicyMode<'_>,
+    ) -> PolicyValueOutput {
+        self.evaluate_raw_core::<true>(x_raw, s, policy_mode)
+    }
+
+    #[inline(always)]
+    fn evaluate_raw_core<const USE_AVX2: bool>(
+        &self,
+        x_raw: &[f32; RAW_STATE_DIM],
+        s: &mut TriAxialScratch,
+        policy_mode: PolicyMode<'_>,
     ) -> PolicyValueOutput {
         let d_cell = self.d_cell;
         let d_model = self.d_model;
@@ -422,7 +825,7 @@ impl TriAxialNet {
                         x_raw[lid_start + clr],
                     ];
                     let cell_off = (r * 5 + c) * d_cell;
-                    self.cell_in.forward(
+                    self.cell_in.forward_impl::<USE_AVX2>(
                         &cell_in_vec,
                         &mut s.h[cell_off..cell_off + d_cell],
                     );
@@ -441,44 +844,66 @@ impl TriAxialNet {
                         &mut s.x_ln[off..off + d_cell],
                     );
                 }
-                // Row mixing: r_msg[i, k] = sum_j x_ln[i, j] * row_mix[j, k]
-                s.r_msg.fill(0.0);
-                for i in 0..5 {
-                    for j in 0..5 {
-                        let x_off = (i * 5 + j) * d_cell;
-                        for k in 0..5 {
-                            let w = blk.row_mix[j * 5 + k];
-                            let dst_off = (i * 5 + k) * d_cell;
-                            for d in 0..d_cell {
-                                s.r_msg[dst_off + d] += s.x_ln[x_off + d] * w;
-                            }
-                        }
+                let mut mixed = false;
+                #[cfg(target_arch = "x86_64")]
+                if USE_AVX2 && d_cell == 16 {
+                    // SAFETY: gated by AVX2+FMA dispatch.
+                    unsafe {
+                        avx2_kernels::triaxial_mix_16(
+                            &s.x_ln,
+                            &blk.row_mix,
+                            &blk.col_mix,
+                            &blk.clr_mix,
+                            &mut s.r_msg,
+                            &mut s.c_msg,
+                            &mut s.d_msg,
+                        );
                     }
+                    mixed = true;
                 }
-                // Col mixing: c_msg[k, j] = sum_i x_ln[i, j] * col_mix[i, k]
-                s.c_msg.fill(0.0);
-                for i in 0..5 {
-                    for k in 0..5 {
-                        let w = blk.col_mix[i * 5 + k];
+                if !mixed {
+                    // Row mixing: r_msg[i, k] = sum_j x_ln[i, j] * row_mix[j, k]
+                    s.r_msg.fill(0.0);
+                    for i in 0..5 {
                         for j in 0..5 {
                             let x_off = (i * 5 + j) * d_cell;
-                            let dst_off = (k * 5 + j) * d_cell;
-                            for d in 0..d_cell {
-                                s.c_msg[dst_off + d] += s.x_ln[x_off + d] * w;
+                            for k in 0..5 {
+                                let w = blk.row_mix[j * 5 + k];
+                                let dst_off = (i * 5 + k) * d_cell;
+                                for d in 0..d_cell {
+                                    s.r_msg[dst_off + d] +=
+                                        s.x_ln[x_off + d] * w;
+                                }
                             }
                         }
                     }
-                }
-                // Color-diagonal mixing
-                s.d_msg.fill(0.0);
-                for cols in &COLOR_COL {
-                    for (r, &src_c) in cols.iter().enumerate() {
-                        let x_off = (r * 5 + src_c) * d_cell;
-                        for (q, &dst_c) in cols.iter().enumerate() {
-                            let w = blk.clr_mix[r * 5 + q];
-                            let dst_off = (q * 5 + dst_c) * d_cell;
-                            for d in 0..d_cell {
-                                s.d_msg[dst_off + d] += s.x_ln[x_off + d] * w;
+                    // Col mixing: c_msg[k, j] = sum_i x_ln[i, j] * col_mix[i, k]
+                    s.c_msg.fill(0.0);
+                    for i in 0..5 {
+                        for k in 0..5 {
+                            let w = blk.col_mix[i * 5 + k];
+                            for j in 0..5 {
+                                let x_off = (i * 5 + j) * d_cell;
+                                let dst_off = (k * 5 + j) * d_cell;
+                                for d in 0..d_cell {
+                                    s.c_msg[dst_off + d] +=
+                                        s.x_ln[x_off + d] * w;
+                                }
+                            }
+                        }
+                    }
+                    // Color-diagonal mixing
+                    s.d_msg.fill(0.0);
+                    for cols in &COLOR_COL {
+                        for (r, &src_c) in cols.iter().enumerate() {
+                            let x_off = (r * 5 + src_c) * d_cell;
+                            for (q, &dst_c) in cols.iter().enumerate() {
+                                let w = blk.clr_mix[r * 5 + q];
+                                let dst_off = (q * 5 + dst_c) * d_cell;
+                                for d in 0..d_cell {
+                                    s.d_msg[dst_off + d] +=
+                                        s.x_ln[x_off + d] * w;
+                                }
                             }
                         }
                     }
@@ -495,7 +920,8 @@ impl TriAxialNet {
                         .copy_from_slice(&s.c_msg[off..off + d_cell]);
                     s.cat4[3 * d_cell..4 * d_cell]
                         .copy_from_slice(&s.d_msg[off..off + d_cell]);
-                    blk.mix_proj.forward(&s.cat4, &mut s.delta);
+                    blk.mix_proj
+                        .forward_impl::<USE_AVX2>(&s.cat4, &mut s.delta);
                     for d in 0..d_cell {
                         s.h[off + d] += s.delta[d];
                     }
@@ -503,11 +929,11 @@ impl TriAxialNet {
                         &s.h[off..off + d_cell],
                         &mut s.x_ln[off..off + d_cell],
                     );
-                    blk.ff1.forward_gelu(
+                    blk.ff1.forward_gelu_impl::<USE_AVX2>(
                         &s.x_ln[off..off + d_cell],
                         &mut s.ff_mid,
                     );
-                    blk.ff2.forward(&s.ff_mid, &mut s.delta);
+                    blk.ff2.forward_impl::<USE_AVX2>(&s.ff_mid, &mut s.delta);
                     for d in 0..d_cell {
                         s.h[off + d] += s.delta[d];
                     }
@@ -526,7 +952,8 @@ impl TriAxialNet {
                 s.h_me.copy_from_slice(&s.x_ln);
             }
 
-            self.board_flat_proj.forward_gelu(&s.x_ln, &mut s.b_proj);
+            self.board_flat_proj
+                .forward_gelu_impl::<USE_AVX2>(&s.x_ln, &mut s.b_proj);
             let b_proj_dim = s.b_proj.len();
             s.fuse_in[..b_proj_dim].copy_from_slice(&s.b_proj);
             let sum_slice = &mut s.fuse_in[b_proj_dim..b_proj_dim + d_cell];
@@ -567,17 +994,21 @@ impl TriAxialNet {
             }
 
             let tok_dst = &mut s.p_tok[p * d_model..(p + 1) * d_model];
-            self.player_fuse.forward_gelu(&s.fuse_in, tok_dst);
-            self.player_val_head.forward(tok_dst, &mut p_vals[p]);
+            self.player_fuse
+                .forward_gelu_impl::<USE_AVX2>(&s.fuse_in, tok_dst);
+            self.player_val_head
+                .forward_impl::<USE_AVX2>(tok_dst, &mut p_vals[p]);
             p_strength[p] = raw_score[p] * 100.0 + p_vals[p][0];
         }
 
         // 2. Factory DeepSets + Center Encoder + Table Embedding.
         s.src_h.fill(0.0); // slot 0 = center, slots 1..10 = factories 0..9
-        self.center_enc.forward_gelu(
-            &x_raw[center_start..center_start + 6],
-            &mut s.src_h[0..d_fac],
-        );
+        if !matches!(policy_mode, PolicyMode::None) {
+            self.center_enc.forward_gelu_impl::<USE_AVX2>(
+                &x_raw[center_start..center_start + 6],
+                &mut s.src_h[0..d_fac],
+            );
+        }
 
         s.f_sum.fill(0.0);
         s.f_max.fill(0.0);
@@ -585,9 +1016,10 @@ impl TriAxialNet {
             let f_slice = &x_raw[fac_start + f * 5..fac_start + (f + 1) * 5];
             let active = f_slice.iter().sum::<f32>() > 1e-6;
             if active {
-                self.fac1.forward_gelu(f_slice, &mut s.fac_mid);
+                self.fac1
+                    .forward_gelu_impl::<USE_AVX2>(f_slice, &mut s.fac_mid);
                 let dst = &mut s.src_h[(f + 1) * d_fac..(f + 2) * d_fac];
-                self.fac2.forward_gelu(&s.fac_mid, dst);
+                self.fac2.forward_gelu_impl::<USE_AVX2>(&s.fac_mid, dst);
                 for d in 0..d_fac {
                     s.f_sum[d] += dst[d];
                     if dst[d] > s.f_max[d] {
@@ -602,7 +1034,8 @@ impl TriAxialNet {
         s.table_in[0..d_fac].copy_from_slice(&s.f_sum);
         s.table_in[d_fac..2 * d_fac].copy_from_slice(&s.f_max);
         s.table_in[2 * d_fac..].copy_from_slice(&x_raw[center_start..]);
-        self.table_proj.forward_gelu(&s.table_in, &mut s.table_emb);
+        self.table_proj
+            .forward_gelu_impl::<USE_AVX2>(&s.table_in, &mut s.table_emb);
 
         // 3. Cross-Player Self-Attention over active players 0..n.
         for p in 0..n {
@@ -612,7 +1045,8 @@ impl TriAxialNet {
             s.fuse_tok_in[2 * d_model] = p_vals[p][0];
             s.fuse_tok_in[2 * d_model + 1] = p_vals[p][1];
             let dst = &mut s.tok[p * d_model..(p + 1) * d_model];
-            self.fuse_tok.forward_gelu(&s.fuse_tok_in, dst);
+            self.fuse_tok
+                .forward_gelu_impl::<USE_AVX2>(&s.fuse_tok_in, dst);
             for d in 0..d_model {
                 dst[d] += self.slot_emb[p * d_model + d];
             }
@@ -629,7 +1063,7 @@ impl TriAxialNet {
                     &s.tok[off..off + d_model],
                     &mut s.ln_buf[off..off + d_model],
                 );
-                blk.qkv.forward(
+                blk.qkv.forward_impl::<USE_AVX2>(
                     &s.ln_buf[off..off + d_model],
                     &mut s.qkv_buf[p * 3 * d_model..(p + 1) * 3 * d_model],
                 );
@@ -670,7 +1104,8 @@ impl TriAxialNet {
                         }
                     }
                 }
-                blk.proj.forward(&s.attn_out, &mut s.proj_buf);
+                blk.proj
+                    .forward_impl::<USE_AVX2>(&s.attn_out, &mut s.proj_buf);
                 let off = p * d_model;
                 for d in 0..d_model {
                     s.tok[off + d] += s.proj_buf[d];
@@ -679,11 +1114,12 @@ impl TriAxialNet {
                     &s.tok[off..off + d_model],
                     &mut s.ln_buf[off..off + d_model],
                 );
-                blk.ff1.forward_gelu(
+                blk.ff1.forward_gelu_impl::<USE_AVX2>(
                     &s.ln_buf[off..off + d_model],
                     &mut s.attn_ff,
                 );
-                blk.ff2.forward(&s.attn_ff, &mut s.proj_buf);
+                blk.ff2
+                    .forward_impl::<USE_AVX2>(&s.attn_ff, &mut s.proj_buf);
                 for d in 0..d_model {
                     s.tok[off + d] += s.proj_buf[d];
                 }
@@ -767,8 +1203,10 @@ impl TriAxialNet {
             s.head_in[sc + 10] = me_rs - mean_opp_rs;
 
             self.head_ln.forward(&s.head_in, &mut s.head_ln_out);
-            self.head1.forward_gelu(&s.head_ln_out, &mut s.head_h);
-            self.head2.forward(&s.head_h, &mut s.head_out);
+            self.head1
+                .forward_gelu_impl::<USE_AVX2>(&s.head_ln_out, &mut s.head_h);
+            self.head2
+                .forward_impl::<USE_AVX2>(&s.head_h, &mut s.head_out);
             margins[p] = s.head_out[0] + (p_strength[p] - max_opp_s);
             win_logits[p] = s.head_out[1];
         }
@@ -788,18 +1226,61 @@ impl TriAxialNet {
             *slot /= sum_wl;
         }
 
+        let mut policy_logits = [0.0f32; ACTION_SPACE];
+        if matches!(policy_mode, PolicyMode::None) {
+            return PolicyValueOutput {
+                policy_logits,
+                win_probs,
+                margins,
+            };
+        }
+
+        // Build active bitmasks when computing only legal actions.
+        let (active_srcs, active_dsts, active_sc, active_rows_by_sc): (
+            u16,
+            u32,
+            u64,
+            [u8; 50],
+        ) = match policy_mode {
+            PolicyMode::Full => {
+                (0x3ff, 0x3fff_ffff, (1u64 << 50) - 1, [0x3f; 50])
+            }
+            PolicyMode::LegalOnly(legal) => {
+                let mut srcs = 0u16;
+                let mut dsts = 0u32;
+                let mut sc_mask = 0u64;
+                let mut rows_by_sc = [0u8; 50];
+                for &(aid, _) in legal {
+                    let src = aid / 30;
+                    let rem = aid % 30;
+                    let c = rem / 6;
+                    let r = rem % 6;
+                    srcs |= 1u16 << src;
+                    dsts |= 1u32 << rem;
+                    let sc_idx = src * 5 + c;
+                    sc_mask |= 1u64 << sc_idx;
+                    rows_by_sc[sc_idx] |= 1u8 << r;
+                }
+                (srcs, dsts, sc_mask, rows_by_sc)
+            }
+            PolicyMode::None => unreachable!(),
+        };
+
         // 5. Permutation-Equivariant Bilinear Policy Head (300 logits for slot 0).
         for src in 0..10 {
-            self.pol_src_proj.forward(
-                &s.src_h[src * d_fac..(src + 1) * d_fac],
-                &mut s.src_base[src * d_pol..(src + 1) * d_pol],
-            );
+            if (active_srcs & (1u16 << src)) != 0 {
+                self.pol_src_proj.forward_impl::<USE_AVX2>(
+                    &s.src_h[src * d_fac..(src + 1) * d_fac],
+                    &mut s.src_base[src * d_pol..(src + 1) * d_pol],
+                );
+            }
         }
 
         // Destination queries Q[color 0..5][row 0..6][d_pol] + context-conditioned fit weights.
         let me_tok = &s.tok[0..d_model];
         let mut fit_w = [0.0f32; 4];
-        self.pol_fit_proj.forward(me_tok, &mut fit_w);
+        self.pol_fit_proj
+            .forward_impl::<USE_AVX2>(me_tok, &mut fit_w);
 
         let mut me_row_rem = [0.0f32; 5];
         for (r, rem_slot) in me_row_rem.iter_mut().enumerate() {
@@ -810,33 +1291,44 @@ impl TriAxialNet {
 
         for (c, cols) in COLOR_COL.iter().enumerate() {
             for (r, &col) in cols.iter().enumerate() {
+                if (active_dsts & (1u32 << (c * 6 + r))) == 0 {
+                    continue;
+                }
                 let cell_off = (r * 5 + col) * d_cell;
                 s.cell_q_in[0..d_cell]
                     .copy_from_slice(&s.h_me[cell_off..cell_off + d_cell]);
                 s.cell_q_in[d_cell..].copy_from_slice(me_tok);
                 let q_off = (c * 6 + r) * d_pol;
-                self.pol_cell_proj.forward_gelu(
+                self.pol_cell_proj.forward_gelu_impl::<USE_AVX2>(
                     &s.cell_q_in,
                     &mut s.dst_q[q_off..q_off + d_pol],
                 );
             }
-            s.trash_q_in[0..d_model].copy_from_slice(me_tok);
-            for k in 0..5 {
-                s.trash_q_in[d_model + k] = if k == c { 1.0 } else { 0.0 };
+            if (active_dsts & (1u32 << (c * 6 + 5))) != 0 {
+                s.trash_q_in[0..d_model].copy_from_slice(me_tok);
+                for k in 0..5 {
+                    s.trash_q_in[d_model + k] = if k == c { 1.0 } else { 0.0 };
+                }
+                let q_off = (c * 6 + 5) * d_pol;
+                self.pol_trash_proj.forward_gelu_impl::<USE_AVX2>(
+                    &s.trash_q_in,
+                    &mut s.dst_q[q_off..q_off + d_pol],
+                );
             }
-            let q_off = (c * 6 + 5) * d_pol;
-            self.pol_trash_proj.forward_gelu(
-                &s.trash_q_in,
-                &mut s.dst_q[q_off..q_off + d_pol],
-            );
         }
 
         let inv_sqrt_dpol = 1.0 / (d_pol as f32).sqrt();
-        let mut policy_logits = [0.0f32; ACTION_SPACE];
         for src in 0..10 {
+            if (active_srcs & (1u16 << src)) == 0 {
+                continue;
+            }
             let sb_off = src * d_pol;
             let start_grab = if src == 0 { center_has_start } else { 0.0 };
             for c in 0..5 {
+                let sc_idx = src * 5 + c;
+                if (active_sc & (1u64 << sc_idx)) == 0 {
+                    continue;
+                }
                 let raw_cnt = if src == 0 {
                     (x_raw[center_start + c] * 10.0).round()
                 } else {
@@ -846,17 +1338,33 @@ impl TriAxialNet {
                 let ce_off = c * d_pol;
                 let cb_off = cnt_bucket * d_pol;
                 for d in 0..d_pol {
-                    s.k_vec[d] = gelu(
-                        s.src_base[sb_off + d]
-                            + self.pol_color_emb[ce_off + d]
-                            + self.pol_cnt_emb[cb_off + d],
-                    );
+                    s.k_vec[d] = s.src_base[sb_off + d]
+                        + self.pol_color_emb[ce_off + d]
+                        + self.pol_cnt_emb[cb_off + d];
                 }
+                #[cfg(target_arch = "x86_64")]
+                if USE_AVX2 {
+                    // SAFETY: gated by AVX2+FMA dispatch.
+                    unsafe { avx2_kernels::gelu_inplace(&mut s.k_vec) };
+                } else {
+                    for v in &mut s.k_vec {
+                        *v = gelu(*v);
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                for v in &mut s.k_vec {
+                    *v = gelu(*v);
+                }
+
+                let rmask = active_rows_by_sc[sc_idx];
                 for (r, &rem) in me_row_rem.iter().enumerate() {
+                    if (rmask & (1u8 << r)) == 0 {
+                        continue;
+                    }
                     let q_off = (c * 6 + r) * d_pol;
                     let mut dot = 0.0f32;
                     for d in 0..d_pol {
-                        dot += s.k_vec[d] * s.dst_q[q_off + d];
+                        dot = s.k_vec[d].mul_add(s.dst_q[q_off + d], dot);
                     }
                     let diff = raw_cnt - rem;
                     let exact_fit = if diff.abs() < 0.5 && raw_cnt > 0.5 {
@@ -874,15 +1382,17 @@ impl TriAxialNet {
                         dot * inv_sqrt_dpol + self.pol_row_bias[r] + fit_bonus;
                 }
                 // Trash destination (r == 5)
-                let q_off = (c * 6 + 5) * d_pol;
-                let mut dot = 0.0f32;
-                for d in 0..d_pol {
-                    dot += s.k_vec[d] * s.dst_q[q_off + d];
+                if (rmask & (1u8 << 5)) != 0 {
+                    let q_off = (c * 6 + 5) * d_pol;
+                    let mut dot = 0.0f32;
+                    for d in 0..d_pol {
+                        dot = s.k_vec[d].mul_add(s.dst_q[q_off + d], dot);
+                    }
+                    let fit_bonus =
+                        fit_w[2] * (raw_cnt / 5.0) + fit_w[3] * start_grab;
+                    policy_logits[src * 30 + c * 6 + 5] =
+                        dot * inv_sqrt_dpol + self.pol_row_bias[5] + fit_bonus;
                 }
-                let fit_bonus =
-                    fit_w[2] * (raw_cnt / 5.0) + fit_w[3] * start_grab;
-                policy_logits[src * 30 + c * 6 + 5] =
-                    dot * inv_sqrt_dpol + self.pol_row_bias[5] + fit_bonus;
             }
         }
 

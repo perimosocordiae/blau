@@ -12,7 +12,9 @@
 use crate::agent::Agent;
 use crate::game_state::{ACTION_SPACE, GameState};
 use crate::player_move::Move;
-use crate::triaxial_net::{PolicyValueOutput, TriAxialNet, TriAxialScratch};
+use crate::triaxial_net::{
+    PolicyMode, PolicyValueOutput, TriAxialNet, TriAxialScratch,
+};
 use crate::value_model::terminal_margin;
 use rand::RngExt;
 use std::sync::Arc;
@@ -130,10 +132,14 @@ impl MctsAgent {
     ) -> Node {
         let n = game.players.len();
         let curr = game.curr_player_idx;
-        let out = self.net.evaluate_game_with_scratch(game, scratch);
-        let value_init = Self::rotated_to_abs(&out, curr, n);
         let legal = game.canonical_legal_actions();
         debug_assert!(!legal.is_empty());
+        let out = self.net.evaluate_game_with_policy_mode(
+            game,
+            scratch,
+            PolicyMode::LegalOnly(&legal),
+        );
+        let value_init = Self::rotated_to_abs(&out, curr, n);
 
         let max_logit = legal
             .iter()
@@ -175,9 +181,10 @@ impl MctsAgent {
         root_game: &GameState,
         arena: &mut Vec<Node>,
         scratch: &mut TriAxialScratch,
+        path: &mut Vec<(usize, usize)>,
         forced_root_edge: Option<usize>,
     ) {
-        let mut path: Vec<(usize, usize)> = Vec::with_capacity(24);
+        path.clear();
         let mut node_idx = 0usize;
         let mut sim_game = root_game.clone();
         let n = root_game.players.len();
@@ -232,8 +239,11 @@ impl MctsAgent {
                 let v = if game_over {
                     Self::exact_terminal_value(&sim_game)
                 } else {
-                    let out =
-                        self.net.evaluate_game_with_scratch(&sim_game, scratch);
+                    let out = self.net.evaluate_game_with_policy_mode(
+                        &sim_game,
+                        scratch,
+                        PolicyMode::None,
+                    );
                     Self::rotated_to_abs(&out, sim_game.curr_player_idx, n)
                 };
                 arena[node_idx].edges[edge_idx].terminal_value = Some(v);
@@ -249,7 +259,7 @@ impl MctsAgent {
         };
 
         // Backpropagate leaf_val to all nodes on path.
-        for &(ni, ei) in &path {
+        for &(ni, ei) in path.iter() {
             let node = &mut arena[ni];
             node.total_visits += 1;
             let edge = &mut node.edges[ei];
@@ -313,6 +323,7 @@ impl MctsAgent {
 
         let mut arena = Vec::with_capacity(self.num_sims + 2);
         arena.push(root);
+        let mut path: Vec<(usize, usize)> = Vec::with_capacity(24);
 
         // Sample annealed Gumbel noise for each legal root action (stronger
         // exploration in rounds 1-2, tighter play in later rounds).
@@ -357,6 +368,7 @@ impl MctsAgent {
                         game,
                         &mut arena,
                         &mut scratch,
+                        &mut path,
                         Some(ei),
                     );
                     sims_left -= 1;
@@ -391,6 +403,7 @@ impl MctsAgent {
                 game,
                 &mut arena,
                 &mut scratch,
+                &mut path,
                 Some(active[0]),
             );
             sims_left -= 1;
@@ -515,8 +528,15 @@ impl Agent for MctsAgent {
         let curr = root.curr_player;
         let mut arena = Vec::with_capacity(self.num_sims + 2);
         arena.push(root);
+        let mut path: Vec<(usize, usize)> = Vec::with_capacity(24);
         for _ in 0..self.num_sims {
-            self.run_simulation(game, &mut arena, &mut scratch, None);
+            self.run_simulation(
+                game,
+                &mut arena,
+                &mut scratch,
+                &mut path,
+                None,
+            );
         }
         arena[0]
             .edges
