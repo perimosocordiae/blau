@@ -264,17 +264,6 @@ impl PlayerState {
         }
         mask
     }
-
-    pub fn valid_moves(&self, c: Color) -> Vec<usize> {
-        let mut rows = self.valid_rows_mask(c);
-        let mut result = Vec::with_capacity(6);
-        while rows != 0 {
-            let row = rows.trailing_zeros() as usize;
-            rows &= rows - 1;
-            result.push(row);
-        }
-        result
-    }
 }
 
 #[test]

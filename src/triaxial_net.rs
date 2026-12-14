@@ -35,8 +35,8 @@ pub fn extract_raw_state(
 ) -> [f32; RAW_STATE_DIM] {
     let mut out = [0.0f32; RAW_STATE_DIM];
     let n = game.players.len();
-    let (factories, center_counts, bag, lid) = game.raw_table_and_bags();
-    let has_table_tiles = factories[0] != [0; 5] || center_counts != [0; 5];
+    let ct = game.canonical_table_and_bags();
+    let has_table_tiles = ct.factories[0] != [0; 5] || ct.center != [0; 5];
     let start_taken = !game.is_start_token_available();
 
     for slot in 0..n.min(4) {
@@ -83,13 +83,13 @@ pub fn extract_raw_state(
     }
 
     let mut cursor = 4 * RAW_PLAYER_DIM;
-    for f in &factories {
+    for f in &ct.factories {
         for &c in f {
             out[cursor] = c as f32 / 4.0;
             cursor += 1;
         }
     }
-    for &c in &center_counts {
+    for &c in &ct.center {
         out[cursor] = c as f32 / 10.0;
         cursor += 1;
     }
@@ -99,11 +99,11 @@ pub fn extract_raw_state(
         0.0
     };
     cursor += 1;
-    for &c in &bag {
+    for &c in &ct.bag {
         out[cursor] = c as f32 / 20.0;
         cursor += 1;
     }
-    for &c in &lid {
+    for &c in &ct.lid {
         out[cursor] = c as f32 / 20.0;
         cursor += 1;
     }

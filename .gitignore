@@ -7,5 +7,4 @@ __pycache__
 Cargo.lock
 *.egg-info
 /blau/*.so
-/arena_runs
 /az_runs

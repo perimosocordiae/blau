@@ -248,33 +248,13 @@ impl GameState {
     }
 
     pub fn remaining_tiles_by_color(&self) -> [usize; 5] {
-        self.table_summary().0
-    }
-
-    /// Returns `(total_by_color, center_by_color, non_empty_factories)` in one pass.
-    pub fn table_summary(&self) -> ([usize; 5], [usize; 5], usize) {
-        let center = self.center.counts.map(usize::from);
-        let mut counts = center;
-        let mut non_empty = 0usize;
+        let mut counts = self.center.counts.map(usize::from);
         for factory in &self.factories {
-            if !factory.is_empty() {
-                non_empty += 1;
-                for (total, &n) in counts.iter_mut().zip(&factory.0) {
-                    *total += usize::from(n);
-                }
+            for (total, &n) in counts.iter_mut().zip(&factory.0) {
+                *total += usize::from(n);
             }
         }
-        (counts, center, non_empty)
-    }
-
-    /// Lossless raw table and public bag/box-lid color counts for neural
-    /// raw-state encoders. Non-empty factories are sorted descending
-    /// lexicographically so factory ordering is canonical.
-    pub fn raw_table_and_bags(
-        &self,
-    ) -> ([[u8; 5]; 9], [u8; 5], [u8; 5], [u8; 5]) {
-        let ct = self.canonical_table_and_bags();
-        (ct.factories, ct.center, ct.bag, ct.lid)
+        counts
     }
 
     /// Canonical table + bag + box-lid representation plus the exact mapping

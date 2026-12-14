@@ -1,9 +1,9 @@
 # blau
 
 This repository contains:
- - a Rust implementation of the core Blau game logic
+ - a Rust implementation of the core Blau game logic and pure-raw Tri-Axial AlphaZero MCTS agents
  - a Python binding to the Rust code
- - a self-play script for testing Blau agents
+ - self-play and AlphaZero training scripts (`scripts/self_play.py`, `scripts/train_alphazero.py`)
 
 ## Usage
 
