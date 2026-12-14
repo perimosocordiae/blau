@@ -15,7 +15,6 @@ use crate::player_move::Move;
 use crate::triaxial_net::{
     PolicyMode, PolicyValueOutput, TriAxialNet, TriAxialScratch,
 };
-use crate::value_model::terminal_margin;
 use rand::RngExt;
 use std::sync::Arc;
 
@@ -126,7 +125,7 @@ impl MctsAgent {
                 (game.players[p].score(), game.players[p].num_full_rows())
                     == best_key;
             let wp = if is_win { win_share } else { 0.0 };
-            let margin = terminal_margin(game, p) as f32;
+            let margin = game.terminal_margin(p) as f32;
             abs_v[p] = wp + 0.05 * (margin / 20.0).tanh();
             abs_m[p] = margin;
         }

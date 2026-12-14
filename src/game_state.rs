@@ -601,49 +601,58 @@ impl GameState {
         result
     }
 
-    /// Compact canonical key for a 2-player within-round state (ignoring
-    /// factory permutation order) for transposition-table lookups.
-    pub(crate) fn two_player_round_key(&self) -> TwoPlayerRoundKey {
-        debug_assert_eq!(self.players.len(), 2);
-        let mut facs = [[0u8; 5]; 5];
-        for (dst, f) in facs.iter_mut().zip(&self.factories) {
-            *dst = f.0;
-        }
-        facs.sort_unstable();
-        let mut p_work_cnt = [[0u8; 5]; 2];
-        let mut p_work_col = [[0u8; 5]; 2];
-        let mut p_trashed = [0u8; 2];
-        for i in 0..2 {
-            let p = &self.players[i];
-            for r in 0..5 {
-                p_work_cnt[i][r] = p.working_count[r] as u8;
-                p_work_col[i][r] = p.working_color[r] as u8;
+    /// Exact terminal evaluation for a finished game: final score margin against
+    /// the best opponent, with a small tiebreak (`±0.5`) on completed horizontal
+    /// rows matching Azul's tie-breaking rule.
+    pub fn terminal_margin(&self, my_idx: usize) -> f64 {
+        let me = &self.players[my_idx];
+        let my_score = me.score();
+        let best_opp = self
+            .players
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != my_idx)
+            .map(|(_, p)| (p.score(), p.num_full_rows()))
+            .max();
+        let Some((opp_score, opp_rows)) = best_opp else {
+            return my_score as f64;
+        };
+        let margin = (my_score - opp_score) as f64;
+        if my_score == opp_score {
+            let my_rows = me.num_full_rows();
+            if my_rows > opp_rows {
+                0.5
+            } else if my_rows < opp_rows {
+                -0.5
+            } else {
+                0.0
             }
-            p_trashed[i] = p.trashed_tiles.len().min(7) as u8;
-        }
-        TwoPlayerRoundKey {
-            factories: facs,
-            center_counts: self.center.counts,
-            center_has_start: self.center.has_start,
-            start_player_idx: self.start_player_idx as u8,
-            curr_player_idx: self.curr_player_idx as u8,
-            p_work_cnt,
-            p_work_col,
-            p_trashed,
+        } else {
+            margin
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct TwoPlayerRoundKey {
-    factories: [[u8; 5]; 5],
-    center_counts: [u8; 5],
-    center_has_start: bool,
-    start_player_idx: u8,
-    curr_player_idx: u8,
-    p_work_cnt: [[u8; 5]; 2],
-    p_work_col: [[u8; 5]; 2],
-    p_trashed: [u8; 2],
+#[test]
+fn terminal_margin_breaks_score_ties_by_full_rows() {
+    let mut rng = ChaCha8Rng::from_seed([13; 32]);
+    let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
+    // Both score 7: player 0 has a full row (5 tile pts + 2 row bonus),
+    // player 1 has a full column (7 col bonus, 0 full rows).
+    gs.players[0].played_tiles[0] = [true, true, true, true, false];
+    gs.players[0].add_tiles(0, Color::Purple, 1).unwrap();
+    gs.players[0].score_round().unwrap();
+    gs.players[0].score_bonuses();
+    for row in &mut gs.players[1].played_tiles {
+        row[0] = true;
+    }
+    gs.players[1].score_bonuses();
+
+    assert!(gs.is_finished());
+    assert_eq!(gs.players[0].score(), 7);
+    assert_eq!(gs.players[1].score(), 7);
+    assert_eq!(gs.terminal_margin(0), 0.5);
+    assert_eq!(gs.terminal_margin(1), -0.5);
 }
 
 #[test]

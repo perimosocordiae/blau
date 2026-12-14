@@ -792,7 +792,7 @@ def eval_vs_tier6(spec_json: str, num_sims: int = 64, games_per_n: int = 60) -> 
             seats[seat] = az
             matchups.append(seats)
             az_seats.append(seat)
-        _, mgs, _, _ = play_matchups(matchups, collect_features=False)
+        _, mgs = play_matchups(matchups)
         ms = np.array([m[s] for m, s in zip(mgs, az_seats)], dtype=np.float64)
         wr = float((np.sum(ms > 0) + 0.5 * np.sum(ms == 0)) / len(ms))
         out[f"wr_{n}p"] = wr

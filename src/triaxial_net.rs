@@ -12,9 +12,107 @@
 
 use crate::game_state::{ACTION_SPACE, GameState};
 use crate::player_move::Move;
-use crate::value_model::{RAW_PLAYER_DIM, RAW_STATE_DIM, extract_raw_state};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
+
+/// Per-player lossless raw state encoding dimension:
+/// - `present` (1) + `wall` (25) + `working_rows` (5 * (5 color one-hot + fill) = 30)
+/// - `floor_len / 7.0` (1) + `score / 100.0` (1) + `is_start` (1) + `is_curr` (1)
+pub const RAW_PLAYER_DIM: usize = 60;
+
+/// Total lossless raw state encoding dimension (303 floats):
+/// - 4 player slots rotated so slot 0 is `my_idx` (`4 * 60 = 240`)
+/// - 9 sorted factories × 5 colors (`/ 4.0`, `45`)
+/// - center: 5 color counts (`/ 10.0`) + start token flag (`6`)
+/// - public tile memory: bag (`/ 20.0`, `5`) + box lid (`/ 20.0`, `5`)
+/// - global metadata: `round_number / 6.0`, `num_players / 4.0` (`2`)
+pub const RAW_STATE_DIM: usize = 4 * RAW_PLAYER_DIM + 9 * 5 + 6 + 10 + 2;
+
+/// Lossless, zero-feature-engineering state encoding from `my_idx`'s perspective.
+pub fn extract_raw_state(
+    game: &GameState,
+    my_idx: usize,
+) -> [f32; RAW_STATE_DIM] {
+    let mut out = [0.0f32; RAW_STATE_DIM];
+    let n = game.players.len();
+    let (factories, center_counts, bag, lid) = game.raw_table_and_bags();
+    let has_table_tiles = factories[0] != [0; 5] || center_counts != [0; 5];
+    let start_taken = !game.is_start_token_available();
+
+    for slot in 0..n.min(4) {
+        let p_idx = (my_idx + slot) % n;
+        let p = &game.players[p_idx];
+        let base = slot * RAW_PLAYER_DIM;
+        let mut cursor = base;
+        out[cursor] = 1.0; // present
+        cursor += 1;
+
+        for row in &p.played_tiles {
+            for &played in row {
+                out[cursor] = if played { 1.0 } else { 0.0 };
+                cursor += 1;
+            }
+        }
+        for r in 0..5 {
+            let cnt = p.working_count[r];
+            let col = p.working_color[r];
+            if cnt > 0 && col.is_movable() {
+                out[cursor + col as usize] = 1.0;
+                out[cursor + 5] = cnt as f32 / (r + 1) as f32;
+            }
+            cursor += 6;
+        }
+        out[cursor] = p.trashed_tiles.len().min(7) as f32 / 7.0;
+        cursor += 1;
+        out[cursor] = p.score() as f32 / 100.0;
+        cursor += 1;
+        out[cursor] = if !game.is_finished()
+            && (!has_table_tiles || start_taken)
+            && game.start_player_idx() == p_idx
+        {
+            1.0
+        } else {
+            0.0
+        };
+        cursor += 1;
+        out[cursor] = if has_table_tiles && game.curr_player_idx == p_idx {
+            1.0
+        } else {
+            0.0
+        };
+    }
+
+    let mut cursor = 4 * RAW_PLAYER_DIM;
+    for f in &factories {
+        for &c in f {
+            out[cursor] = c as f32 / 4.0;
+            cursor += 1;
+        }
+    }
+    for &c in &center_counts {
+        out[cursor] = c as f32 / 10.0;
+        cursor += 1;
+    }
+    out[cursor] = if has_table_tiles && game.is_start_token_available() {
+        1.0
+    } else {
+        0.0
+    };
+    cursor += 1;
+    for &c in &bag {
+        out[cursor] = c as f32 / 20.0;
+        cursor += 1;
+    }
+    for &c in &lid {
+        out[cursor] = c as f32 / 20.0;
+        cursor += 1;
+    }
+    out[cursor] = game.round_number() as f32 / 6.0;
+    cursor += 1;
+    out[cursor] = n as f32 / 4.0;
+    debug_assert_eq!(cursor + 1, RAW_STATE_DIM);
+    out
+}
 
 const BINARY_MAGIC: &[u8; 4] = b"BLAZ";
 const BINARY_VERSION: u32 = 1;
@@ -1724,5 +1822,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn extract_raw_state_encodes_players_table_and_bags() {
+        let mut rng = ChaCha8Rng::from_seed([31; 32]);
+        let mut gs = GameState::new(&["A", "B"], &mut rng).unwrap();
+        gs.start_round();
+        let raw0 = extract_raw_state(&gs, 0);
+        let raw1 = extract_raw_state(&gs, 1);
+        assert_eq!(raw0.len(), RAW_STATE_DIM);
+        assert_eq!(raw0[0], 1.0);
+        assert_eq!(raw0[RAW_PLAYER_DIM], 1.0);
+        assert_eq!(raw0[2 * RAW_PLAYER_DIM], 0.0);
+        assert_eq!(raw0[3 * RAW_PLAYER_DIM], 0.0);
+        assert_eq!(raw0[59] + raw0[RAW_PLAYER_DIM + 59], 1.0);
+        assert_eq!(raw0[59], raw1[RAW_PLAYER_DIM + 59]);
+        let fac_tiles: f32 = raw0[4 * RAW_PLAYER_DIM..4 * RAW_PLAYER_DIM + 45]
+            .iter()
+            .sum::<f32>()
+            * 4.0;
+        assert!((fac_tiles - 20.0).abs() < 1e-5);
+        let bag_start = 4 * RAW_PLAYER_DIM + 45 + 6;
+        let bag_tiles: f32 =
+            raw0[bag_start..bag_start + 5].iter().sum::<f32>() * 20.0;
+        assert!((bag_tiles - 80.0).abs() < 1e-5);
     }
 }

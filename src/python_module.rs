@@ -1,13 +1,9 @@
-use crate::agent::{AdversarialSearchAgent, Agent, create_agent_by_index};
+use crate::agent::{Agent, create_agent_by_index};
 use crate::game_state::{self, ACTION_SPACE};
 use crate::mcts::MctsAgent;
 use crate::player_move;
 use crate::player_state::all_bonuses;
-use crate::triaxial_net::TriAxialNet;
-use crate::value_model::{
-    FEATURE_NAMES, NUM_FEATURES, RAW_STATE_DIM, ValueModelSpec,
-    extract_features, extract_raw_state, terminal_margin,
-};
+use crate::triaxial_net::{RAW_STATE_DIM, TriAxialNet, extract_raw_state};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -66,18 +62,11 @@ impl BlauState {
         self.gs.is_finished()
     }
 
-    fn features(&self, player_idx: usize) -> PyResult<Vec<f64>> {
-        if player_idx >= self.gs.players.len() {
-            return Err(PyIndexError::new_err("player_idx out of range"));
-        }
-        Ok(extract_features(&self.gs, player_idx).to_vec())
-    }
-
     fn terminal_margin(&self, player_idx: usize) -> PyResult<f64> {
         if player_idx >= self.gs.players.len() {
             return Err(PyIndexError::new_err("player_idx out of range"));
         }
-        Ok(terminal_margin(&self.gs, player_idx))
+        Ok(self.gs.terminal_margin(player_idx))
     }
 }
 
@@ -140,43 +129,6 @@ impl BlauAgent {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (
-        spec_json,
-        num_branches = 4,
-        search_plies = 3,
-        root_branches = None,
-        two_player_plies = None,
-        tactical_moves = false,
-        value_order_interior = false,
-    ))]
-    fn from_model_json(
-        spec_json: &str,
-        num_branches: usize,
-        search_plies: usize,
-        root_branches: Option<usize>,
-        two_player_plies: Option<usize>,
-        tactical_moves: bool,
-        value_order_interior: bool,
-    ) -> PyResult<Self> {
-        let spec: ValueModelSpec = serde_json::from_str(spec_json)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let model = spec.build().map_err(PyValueError::new_err)?;
-        let mut agent =
-            AdversarialSearchAgent::new(num_branches, search_plies, model)
-                .with_tactical_moves(tactical_moves)
-                .with_value_order_interior(value_order_interior);
-        if let Some(rb) = root_branches {
-            agent = agent.with_root_branches(rb);
-        }
-        if let Some(tp) = two_player_plies {
-            agent = agent.with_two_player_plies(tp);
-        }
-        Ok(Self {
-            ga: Arc::new(agent),
-        })
-    }
-
-    #[staticmethod]
     #[pyo3(signature = (spec_json, num_sims = 64, c_puct = 1.25))]
     fn from_triaxial_json(
         spec_json: &str,
@@ -199,24 +151,17 @@ impl BlauAgent {
     }
 }
 
-type SingleGameResult = (Vec<i32>, Vec<f64>, Vec<Vec<f64>>, Vec<f64>);
-type BatchGameResult = (Vec<Vec<i32>>, Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<f64>);
+type SingleGameResult = (Vec<i32>, Vec<f64>);
+type BatchGameResult = (Vec<Vec<i32>>, Vec<Vec<f64>>);
 
 fn run_single_game(
     agents: &[Arc<dyn Agent + Send + Sync>],
-    collect_features: bool,
-    collect_mid_round: bool,
     rng: &mut impl rand::Rng,
 ) -> Result<SingleGameResult, String> {
     let n = agents.len();
     let names: Vec<String> = (0..n).map(|i| format!("P{i}")).collect();
     let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut gs = game_state::GameState::new(&name_refs, rng)?;
-    let mut round_records: Vec<(
-        [f64; crate::value_model::NUM_FEATURES],
-        usize,
-    )> = Vec::new();
-    let mut turn_counter = 0usize;
     loop {
         gs.start_round();
         loop {
@@ -224,47 +169,25 @@ fn run_single_game(
             if gs.take_turn(&mv)? {
                 break;
             }
-            turn_counter += 1;
-            if collect_features
-                && collect_mid_round
-                && turn_counter.is_multiple_of(2)
-            {
-                for p in 0..n {
-                    round_records.push((extract_features(&gs, p), p));
-                }
-            }
         }
         if gs.finish_round()? {
             break;
         }
-        if collect_features {
-            for p in 0..n {
-                round_records.push((extract_features(&gs, p), p));
-            }
-        }
     }
     let scores: Vec<i32> = gs.players.iter().map(|p| p.score()).collect();
-    let margins: Vec<f64> = (0..n).map(|p| terminal_margin(&gs, p)).collect();
-    let mut features = Vec::with_capacity(round_records.len());
-    let mut targets = Vec::with_capacity(round_records.len());
-    for (feat, p) in round_records {
-        features.push(feat.to_vec());
-        targets.push(margins[p]);
-    }
-    Ok((scores, margins, features, targets))
+    let margins: Vec<f64> = (0..n).map(|p| gs.terminal_margin(p)).collect();
+    Ok((scores, margins))
 }
 
 #[pyfunction]
-#[pyo3(signature = (matchups, collect_features = false, num_threads = None, collect_mid_round = false))]
+#[pyo3(signature = (matchups, num_threads = None))]
 fn play_matchups(
     py: Python<'_>,
     matchups: Vec<Vec<PyRef<'_, BlauAgent>>>,
-    collect_features: bool,
     num_threads: Option<usize>,
-    collect_mid_round: bool,
 ) -> PyResult<BatchGameResult> {
     if matchups.is_empty() {
-        return Ok((vec![], vec![], vec![], vec![]));
+        return Ok((vec![], vec![]));
     }
     let mut rust_matchups: Vec<Vec<Arc<dyn Agent + Send + Sync>>> =
         Vec::with_capacity(matchups.len());
@@ -295,21 +218,13 @@ fn play_matchups(
                             let mut rng = rand::rng();
                             let mut scores = Vec::with_capacity(chunk.len());
                             let mut margins = Vec::with_capacity(chunk.len());
-                            let mut features = Vec::new();
-                            let mut targets = Vec::new();
                             for agents in chunk {
-                                let (sc, mg, ft, tg) = run_single_game(
-                                    agents,
-                                    collect_features,
-                                    collect_mid_round,
-                                    &mut rng,
-                                )?;
+                                let (sc, mg) =
+                                    run_single_game(agents, &mut rng)?;
                                 scores.push(sc);
                                 margins.push(mg);
-                                features.extend(ft);
-                                targets.extend(tg);
                             }
-                            Ok((scores, margins, features, targets))
+                            Ok((scores, margins))
                         })
                     })
                     .collect();
@@ -324,247 +239,14 @@ fn play_matchups(
 
         let mut all_scores = Vec::with_capacity(rust_matchups.len());
         let mut all_margins = Vec::with_capacity(rust_matchups.len());
-        let mut all_features = Vec::new();
-        let mut all_targets = Vec::new();
         for res in chunk_results {
-            let (sc, mg, ft, tg) = res?;
+            let (sc, mg) = res?;
             all_scores.extend(sc);
             all_margins.extend(mg);
-            all_features.extend(ft);
-            all_targets.extend(tg);
         }
-        Ok((all_scores, all_margins, all_features, all_targets))
+        Ok((all_scores, all_margins))
     });
 
-    result.map_err(PyValueError::new_err)
-}
-
-struct PairedRecord {
-    feat: [f32; NUM_FEATURES],
-    raw: [f32; RAW_STATE_DIM],
-    player_idx: usize,
-    is_mid: u8,
-    round_delta: f32,
-}
-
-#[derive(Default)]
-struct PairedChunk {
-    game_ids: Vec<usize>,
-    num_players: Vec<u8>,
-    is_mid_round: Vec<u8>,
-    feat_flat: Vec<f32>,
-    raw_flat: Vec<f32>,
-    margins: Vec<f32>,
-    wins: Vec<f32>,
-    round_deltas: Vec<f32>,
-    final_bonuses: Vec<f32>,
-}
-
-type PairedDatasetResult = (
-    Vec<usize>,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-);
-
-/// Plays matchups in parallel and records BOTH the 59 hand-crafted features and
-/// the 303-dim lossless raw state encoding (plus auxiliary round/bonus targets)
-/// on the exact same trajectories for apples-to-apples architecture comparisons.
-#[pyfunction]
-#[pyo3(signature = (matchups, num_threads = None))]
-fn collect_paired_dataset(
-    py: Python<'_>,
-    matchups: Vec<Vec<PyRef<'_, BlauAgent>>>,
-    num_threads: Option<usize>,
-) -> PyResult<PairedDatasetResult> {
-    if matchups.is_empty() {
-        return Ok((
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-        ));
-    }
-    let mut rust_matchups: Vec<(usize, Vec<Arc<dyn Agent + Send + Sync>>)> =
-        Vec::with_capacity(matchups.len());
-    for (gid, m) in matchups.into_iter().enumerate() {
-        if m.is_empty() {
-            return Err(PyValueError::new_err(
-                "Each matchup must contain at least one agent.",
-            ));
-        }
-        rust_matchups
-            .push((gid, m.into_iter().map(|a| Arc::clone(&a.ga)).collect()));
-    }
-    let threads = num_threads
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1)
-        })
-        .clamp(1, rust_matchups.len());
-
-    let result: Result<PairedDatasetResult, String> = py.detach(|| {
-        let chunk_size = rust_matchups.len().div_ceil(threads);
-        let chunks: Vec<Result<PairedChunk, String>> =
-            std::thread::scope(|s| {
-                let handles: Vec<_> = rust_matchups
-                    .chunks(chunk_size)
-                    .map(|chunk| {
-                        s.spawn(move || {
-                            let mut rng = rand::rng();
-                            let mut out = PairedChunk::default();
-                            for (gid, agents) in chunk {
-                                let n = agents.len();
-                                let names: Vec<String> =
-                                    (0..n).map(|i| format!("P{i}")).collect();
-                                let name_refs: Vec<&str> =
-                                    names.iter().map(String::as_str).collect();
-                                let mut gs = game_state::GameState::new(
-                                    &name_refs, &mut rng,
-                                )?;
-                                let mut records: Vec<PairedRecord> = Vec::new();
-                                let mut turn_counter = 0usize;
-                                loop {
-                                    let scores_before: Vec<i32> = gs
-                                        .players
-                                        .iter()
-                                        .map(|p| p.score())
-                                        .collect();
-                                    let round_start_idx = records.len();
-                                    gs.start_round();
-                                    loop {
-                                        let mv = agents[gs.curr_player_idx]
-                                            .choose_action(&gs);
-                                        if gs.take_turn(&mv)? {
-                                            break;
-                                        }
-                                        turn_counter += 1;
-                                        if turn_counter.is_multiple_of(2) {
-                                            for p in 0..n {
-                                                let feat =
-                                                    extract_features(&gs, p)
-                                                        .map(|v| v as f32);
-                                                let raw =
-                                                    extract_raw_state(&gs, p);
-                                                records.push(PairedRecord {
-                                                    feat,
-                                                    raw,
-                                                    player_idx: p,
-                                                    is_mid: 1,
-                                                    round_delta: 0.0,
-                                                });
-                                            }
-                                        }
-                                    }
-                                    let done = gs.finish_round()?;
-                                    // Backfill actual round score deltas for mid-round samples.
-                                    for rec in &mut records[round_start_idx..] {
-                                        let p = rec.player_idx;
-                                        rec.round_delta = (gs.players[p]
-                                            .score()
-                                            - scores_before[p])
-                                            as f32;
-                                    }
-                                    if done {
-                                        break;
-                                    }
-                                    for p in 0..n {
-                                        let feat = extract_features(&gs, p)
-                                            .map(|v| v as f32);
-                                        let raw = extract_raw_state(&gs, p);
-                                        records.push(PairedRecord {
-                                            feat,
-                                            raw,
-                                            player_idx: p,
-                                            is_mid: 0,
-                                            round_delta: 0.0,
-                                        });
-                                    }
-                                }
-                                let margins: Vec<f32> = (0..n)
-                                    .map(|p| terminal_margin(&gs, p) as f32)
-                                    .collect();
-                                let wins: Vec<f32> = margins
-                                    .iter()
-                                    .map(|&m| {
-                                        if m > 0.0 {
-                                            1.0
-                                        } else if m == 0.0 {
-                                            0.5
-                                        } else {
-                                            0.0
-                                        }
-                                    })
-                                    .collect();
-                                let bonuses: Vec<f32> = gs
-                                    .players
-                                    .iter()
-                                    .map(|p| {
-                                        all_bonuses(&p.played_tiles) as f32
-                                    })
-                                    .collect();
-                                for rec in records {
-                                    let p = rec.player_idx;
-                                    out.game_ids.push(*gid);
-                                    out.num_players.push(n as u8);
-                                    out.is_mid_round.push(rec.is_mid);
-                                    out.feat_flat.extend_from_slice(&rec.feat);
-                                    out.raw_flat.extend_from_slice(&rec.raw);
-                                    out.margins.push(margins[p]);
-                                    out.wins.push(wins[p]);
-                                    out.round_deltas.push(rec.round_delta);
-                                    out.final_bonuses.push(bonuses[p]);
-                                }
-                            }
-                            Ok(out)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .map_err(|_| "worker thread panicked".to_string())?
-                    })
-                    .collect()
-            });
-
-        let mut merged = PairedChunk::default();
-        for res in chunks {
-            let c = res?;
-            merged.game_ids.extend(c.game_ids);
-            merged.num_players.extend(c.num_players);
-            merged.is_mid_round.extend(c.is_mid_round);
-            merged.feat_flat.extend(c.feat_flat);
-            merged.raw_flat.extend(c.raw_flat);
-            merged.margins.extend(c.margins);
-            merged.wins.extend(c.wins);
-            merged.round_deltas.extend(c.round_deltas);
-            merged.final_bonuses.extend(c.final_bonuses);
-        }
-        Ok((
-            merged.game_ids,
-            merged.num_players,
-            merged.is_mid_round,
-            merged.feat_flat,
-            merged.raw_flat,
-            merged.margins,
-            merged.wins,
-            merged.round_deltas,
-            merged.final_bonuses,
-        ))
-    });
     result.map_err(PyValueError::new_err)
 }
 
@@ -664,7 +346,7 @@ fn push_az_game_records(
     let mut margins_abs = [0.0f32; 4];
     let mut bonuses_abs = [0.0f32; 4];
     for p in 0..n {
-        margins_abs[p] = terminal_margin(gs, p) as f32;
+        margins_abs[p] = gs.terminal_margin(p) as f32;
         bonuses_abs[p] = all_bonuses(&gs.players[p].played_tiles) as f32;
     }
     for rec in records {
@@ -982,14 +664,12 @@ fn play_alphazero_selfplay(
 #[pymodule]
 fn blau(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__doc__", "Blau's core game logic.")?;
-    m.add("FEATURE_NAMES", FEATURE_NAMES.to_vec())?;
     m.add("RAW_STATE_DIM", RAW_STATE_DIM)?;
     m.add("ACTION_SPACE", ACTION_SPACE)?;
     m.add_class::<BlauMove>()?;
     m.add_class::<BlauState>()?;
     m.add_class::<BlauAgent>()?;
     m.add_function(wrap_pyfunction!(play_matchups, m)?)?;
-    m.add_function(wrap_pyfunction!(collect_paired_dataset, m)?)?;
     m.add_function(wrap_pyfunction!(triaxial_eval_raw, m)?)?;
     m.add_function(wrap_pyfunction!(collect_imitation_data, m)?)?;
     m.add_function(wrap_pyfunction!(play_alphazero_selfplay, m)?)?;

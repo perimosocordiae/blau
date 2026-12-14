@@ -21,42 +21,26 @@ def main():
     ap.add_argument("--test_level", type=int, default=2)
     ap.add_argument("--base_model", type=Path, default=None)
     ap.add_argument("--test_model", type=Path, default=None)
-    ap.add_argument("--num_branches", type=int, default=4)
-    ap.add_argument("--base_search_plies", type=int, default=3)
-    ap.add_argument("--test_search_plies", type=int, default=3)
-    ap.add_argument("--root_branches", type=int, default=None)
-    ap.add_argument("--two_player_plies", type=int, default=None)
-    ap.add_argument("--tactical_moves", action="store_true")
-    ap.add_argument("--test_value_order_interior", action="store_true")
+    ap.add_argument("--base_sims", type=int, default=64)
+    ap.add_argument("--test_sims", type=int, default=64)
     args = ap.parse_args()
 
     def make_agent(
         level: int,
         model_path: Path | None,
-        search_plies: int,
-        value_order_interior: bool = False,
+        num_sims: int,
     ) -> BlauAgent:
         if model_path is not None:
-            return BlauAgent.from_model_json(
+            return BlauAgent.from_triaxial_json(
                 model_path.read_text(),
-                num_branches=args.num_branches,
-                search_plies=search_plies,
-                root_branches=args.root_branches,
-                two_player_plies=args.two_player_plies,
-                tactical_moves=args.tactical_moves,
-                value_order_interior=value_order_interior,
+                num_sims=num_sims,
             )
         return BlauAgent(level)
 
     agents = [
-        make_agent(
-            args.test_level,
-            args.test_model,
-            args.test_search_plies,
-            value_order_interior=args.test_value_order_interior,
-        )
+        make_agent(args.test_level, args.test_model, args.test_sims)
     ] + [
-        make_agent(args.base_level, args.base_model, args.base_search_plies)
+        make_agent(args.base_level, args.base_model, args.base_sims)
         for _ in range(args.num_players - 1)
     ]
     agent_names = ["Test", "B", "C", "D"][: args.num_players]

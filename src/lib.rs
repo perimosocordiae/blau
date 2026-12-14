@@ -8,4 +8,3 @@ pub mod player_state;
 #[cfg(feature = "pyo3")]
 mod python_module;
 pub mod triaxial_net;
-pub mod value_model;

@@ -1,4 +1,3 @@
-FEATURE_NAMES: list[str]
 RAW_STATE_DIM: int
 ACTION_SPACE: int
 
@@ -25,22 +24,11 @@ class BlauState:
     def to_json(self) -> str: ...
     def players(self) -> list[tuple[str, int]]: ...
     def is_finished(self) -> bool: ...
-    def features(self, player_idx: int) -> list[float]: ...
     def terminal_margin(self, player_idx: int) -> float: ...
 
 
 class BlauAgent:
     def __init__(self, difficulty: int) -> None: ...
-    @staticmethod
-    def from_model_json(
-        spec_json: str,
-        num_branches: int = 4,
-        search_plies: int = 3,
-        root_branches: int | None = None,
-        two_player_plies: int | None = None,
-        tactical_moves: bool = False,
-        value_order_interior: bool = False,
-    ) -> "BlauAgent": ...
     @staticmethod
     def from_triaxial_json(
         spec_json: str,
@@ -52,26 +40,8 @@ class BlauAgent:
 
 def play_matchups(
     matchups: list[list[BlauAgent]],
-    collect_features: bool = False,
     num_threads: int | None = None,
-    collect_mid_round: bool = False,
-) -> tuple[list[list[int]], list[list[float]], list[list[float]], list[float]]: ...
-
-
-def collect_paired_dataset(
-    matchups: list[list[BlauAgent]],
-    num_threads: int | None = None,
-) -> tuple[
-    list[int],
-    list[int],
-    list[int],
-    list[float],
-    list[float],
-    list[float],
-    list[float],
-    list[float],
-    list[float],
-]: ...
+) -> tuple[list[list[int]], list[list[float]]]: ...
 
 
 def triaxial_eval_raw(
