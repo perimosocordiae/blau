@@ -1,9 +1,10 @@
-use crate::agent::{Agent, create_agent_by_index};
+use crate::agent::triaxial_net::{
+    RAW_STATE_DIM, TriAxialNet, extract_raw_state,
+};
+use crate::agent::{Agent, MctsAgent, create_agent_by_index};
 use crate::game_state::{self, ACTION_SPACE};
-use crate::mcts::MctsAgent;
 use crate::player_move;
 use crate::player_state::all_bonuses;
-use crate::triaxial_net::{RAW_STATE_DIM, TriAxialNet, extract_raw_state};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use std::sync::Arc;

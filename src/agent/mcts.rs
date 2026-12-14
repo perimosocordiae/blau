@@ -9,12 +9,12 @@
 //! - During evaluation (`Agent::choose_action`), runs deterministic PUCT for
 //!   `num_sims` simulations and picks the highest-visit move.
 
-use crate::agent::Agent;
-use crate::game_state::{ACTION_SPACE, GameState};
-use crate::player_move::Move;
-use crate::triaxial_net::{
+use super::Agent;
+use super::triaxial_net::{
     PolicyMode, PolicyValueOutput, TriAxialNet, TriAxialScratch,
 };
+use crate::game_state::{ACTION_SPACE, GameState};
+use crate::player_move::Move;
 use rand::RngExt;
 use std::sync::Arc;
 

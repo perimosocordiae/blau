@@ -123,7 +123,7 @@ pub fn default_triaxial_net() -> Arc<TriAxialNet> {
     static MODEL: OnceLock<Arc<TriAxialNet>> = OnceLock::new();
     Arc::clone(MODEL.get_or_init(|| {
         let net = TriAxialNet::from_bytes(include_bytes!(
-            "../models/triaxial_winner.bin"
+            "../../models/triaxial_winner.bin"
         ))
         .expect("embedded models/triaxial_winner.bin must be valid");
         Arc::new(net)
@@ -1773,7 +1773,7 @@ mod tests {
 
     #[test]
     fn embedded_triaxial_binary_roundtrip_and_legal_only_parity() {
-        let embedded = include_bytes!("../models/triaxial_winner.bin");
+        let embedded = include_bytes!("../../models/triaxial_winner.bin");
         let net = default_triaxial_net();
         assert_eq!(net.to_bytes(), embedded);
 

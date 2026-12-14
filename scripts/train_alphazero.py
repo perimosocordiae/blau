@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pure-Raw Tri-Axial Gumbel AlphaZero training for Blau.
 
-Rust (`src/triaxial_net.rs`, `src/mcts.rs`) handles all game logic, raw state
+Rust (`src/agent/triaxial_net.rs`, `src/agent/mcts.rs`) handles all game logic, raw state
 encoding, `f32` inference, and parallel multi-player Gumbel MCTS self-play;
 Python (JAX + optax) handles neural network training and JSON weight export.
 
