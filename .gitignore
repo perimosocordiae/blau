@@ -3,8 +3,11 @@
 /target
 /wheelhouse
 __pycache__
+.venv
 .vscode
 Cargo.lock
+uv.lock
 *.egg-info
 /blau/*.so
+/blau/*.pyd
 /az_runs

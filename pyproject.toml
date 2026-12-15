@@ -1,2 +1,41 @@
 [build-system]
-requires = ["setuptools", "wheel", "setuptools-rust"]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "blau"
+version = "0.1.8"
+description = "Rust implementation and Python bindings for Blau"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "CJ Carey", email = "perimosocordiae@gmail.com" }]
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+self-play = [
+    "matplotlib",
+    "numpy",
+    "pandas",
+    "scipy",
+]
+train = [
+    "jax",
+    "matplotlib",
+    "numpy",
+    "optax",
+]
+
+[tool.maturin]
+module-name = "blau.blau"
+features = ["pyo3"]
+profile = "release"
+include = [{ path = "models/triaxial_winner.bin", format = "sdist" }]
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "src/**/*.rs" },
+    { file = "models/**" },
+]

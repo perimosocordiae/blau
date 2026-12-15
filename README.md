@@ -9,19 +9,26 @@ This repository contains:
 
 Test the Rust code:
 
-```
+```sh
 cargo test
 ```
 
-Build and install the Python package:
+Python workflows use [`uv`](https://docs.astral.sh/uv/), which builds the PyO3 Rust extension automatically:
 
-```
-pip install --user -e .
+Build and install the Python package into `.venv`:
+
+```sh
+uv sync
 ```
 
-Run the self-play script (requires extra deps):
+Run the self-play evaluation script:
 
+```sh
+uv run --group self-play scripts/self_play.py --plot
 ```
-pip install --user pandas matplotlib scipy
-python3 scripts/self_play.py --plot
+
+Run the AlphaZero training script (or verify Rust/JAX parity):
+
+```sh
+uv run --group train scripts/train_alphazero.py --verify_parity
 ```
