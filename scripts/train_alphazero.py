@@ -94,12 +94,9 @@ def init_triaxial_block(key, d_cell: int):
     k1, k2, k3, k4, k5 = jax.random.split(key, 5)
     return {
         "ln1": init_ln(d_cell),
-        "row_mix": jax.random.normal(k1, (5, 5), dtype=jnp.float32)
-        * np.sqrt(1.0 / 5),
-        "col_mix": jax.random.normal(k2, (5, 5), dtype=jnp.float32)
-        * np.sqrt(1.0 / 5),
-        "clr_mix": jax.random.normal(k3, (5, 5), dtype=jnp.float32)
-        * np.sqrt(1.0 / 5),
+        "row_mix": jax.random.normal(k1, (5, 5), dtype=jnp.float32) * np.sqrt(1.0 / 5),
+        "col_mix": jax.random.normal(k2, (5, 5), dtype=jnp.float32) * np.sqrt(1.0 / 5),
+        "clr_mix": jax.random.normal(k3, (5, 5), dtype=jnp.float32) * np.sqrt(1.0 / 5),
         "mix_proj": init_linear(
             k4, 4 * d_cell, d_cell, scale=np.sqrt(1.0 / (4 * d_cell))
         ),
@@ -128,21 +125,15 @@ def apply_triaxial_block(blk, h):
         blk["mix_proj"], jnp.concatenate([x, r_msg, c_msg, d_msg], axis=-1)
     )
     h2 = apply_ln(blk["ln2"], h)
-    return h + apply_linear(
-        blk["ff2"], jax.nn.gelu(apply_linear(blk["ff1"], h2))
-    )
+    return h + apply_linear(blk["ff2"], jax.nn.gelu(apply_linear(blk["ff1"], h2)))
 
 
 def init_attn_block(key, d_model: int):
     k1, k2, k3, k4 = jax.random.split(key, 4)
     return {
         "ln1": init_ln(d_model),
-        "qkv": init_linear(
-            k1, d_model, 3 * d_model, scale=np.sqrt(1.0 / d_model)
-        ),
-        "proj": init_linear(
-            k2, d_model, d_model, scale=np.sqrt(1.0 / d_model)
-        ),
+        "qkv": init_linear(k1, d_model, 3 * d_model, scale=np.sqrt(1.0 / d_model)),
+        "proj": init_linear(k2, d_model, d_model, scale=np.sqrt(1.0 / d_model)),
         "ln2": init_ln(d_model),
         "ff1": init_linear(k3, d_model, 2 * d_model),
         "ff2": init_linear(
@@ -191,9 +182,7 @@ def init_triaxial_pv_net(
     head_in = 6 * d_model + 11
     return {
         "cell_in": init_linear(keys[0], 9, d_cell),
-        "cell_pos": jax.random.normal(
-            keys[1], (5, 5, d_cell), dtype=jnp.float32
-        )
+        "cell_pos": jax.random.normal(keys[1], (5, 5, d_cell), dtype=jnp.float32)
         * 0.05,
         "board_blocks": board_blocks,
         "board_ln": init_ln(d_cell),
@@ -204,10 +193,7 @@ def init_triaxial_pv_net(
         "fac2": init_linear(keys[7], d_fac, d_fac),
         "center_enc": init_linear(keys[8], 6, d_fac),
         "table_proj": init_linear(keys[9], 2 * d_fac + 18, d_model),
-        "slot_emb": jax.random.normal(
-            keys[10], (4, d_model), dtype=jnp.float32
-        )
-        * 0.02,
+        "slot_emb": jax.random.normal(keys[10], (4, d_model), dtype=jnp.float32) * 0.02,
         "fuse_tok": init_linear(keys[11], 2 * d_model + 2, d_model),
         "attn_blocks": attn_blocks,
         "head_ln": init_ln(head_in),
@@ -215,13 +201,9 @@ def init_triaxial_pv_net(
         "head2": init_linear(keys[14], d_model, 4),
         # Policy head
         "pol_src_proj": init_linear(keys[15], d_fac, d_pol),
-        "pol_color_emb": jax.random.normal(
-            keys[16], (5, d_pol), dtype=jnp.float32
-        )
+        "pol_color_emb": jax.random.normal(keys[16], (5, d_pol), dtype=jnp.float32)
         * 0.05,
-        "pol_cnt_emb": jax.random.normal(
-            keys[17], (6, d_pol), dtype=jnp.float32
-        )
+        "pol_cnt_emb": jax.random.normal(keys[17], (6, d_pol), dtype=jnp.float32)
         * 0.05,
         "pol_fit_proj": init_linear(keys[20], d_model, 4, scale=0.05),
         "pol_cell_proj": init_linear(keys[18], d_cell + d_model, d_pol),
@@ -279,7 +261,10 @@ def apply_triaxial_pv_net(params, x_raw, num_heads: int = 4):
         ],
         axis=-1,
     )
-    h = apply_linear(params["cell_in"], cell_feats) + params["cell_pos"][None, None, :, :, :]
+    h = (
+        apply_linear(params["cell_in"], cell_feats)
+        + params["cell_pos"][None, None, :, :, :]
+    )
     for blk in params["board_blocks"]:
         h = apply_triaxial_block(blk, h)
     h = apply_ln(params["board_ln"], h)  # (B, 4, 5, 5, d_cell)
@@ -413,18 +398,14 @@ def apply_triaxial_pv_net(params, x_raw, num_heads: int = 4):
     cnt_bucket = jnp.clip(src_raw_cnt.astype(jnp.int32), 0, 5)
     cnt_emb = params["pol_cnt_emb"][cnt_bucket]  # (B, 10, 5, d_pol)
     K = jax.nn.gelu(
-        src_base[:, :, None, :]
-        + params["pol_color_emb"][None, None, :, :]
-        + cnt_emb
+        src_base[:, :, None, :] + params["pol_color_emb"][None, None, :, :] + cnt_emb
     )  # (B, 10, 5, d_pol)
 
     # Destination queries Q[b, c, r, d_pol]
     me_tok = tok[:, 0, :]  # (B, d_model)
     r_grid = jnp.broadcast_to(jnp.arange(5)[None, :], (5, 5))
     h_me_by_cr = h_me[:, r_grid, COLOR_COLS_J, :]  # (B, 5 colors, 5 rows, d_cell)
-    me_tok_cr = jnp.broadcast_to(
-        me_tok[:, None, None, :], (B, 5, 5, me_tok.shape[-1])
-    )
+    me_tok_cr = jnp.broadcast_to(me_tok[:, None, None, :], (B, 5, 5, me_tok.shape[-1]))
     q_rows = jax.nn.gelu(
         apply_linear(
             params["pol_cell_proj"],
@@ -507,21 +488,13 @@ def export_triaxial_json(params, num_heads: int = 4) -> str:
         "d_pol": d_pol,
         "num_heads": num_heads,
         "cell_in": _export_linear(params["cell_in"]),
-        "cell_pos": np.asarray(params["cell_pos"], dtype=np.float32)
-        .ravel()
-        .tolist(),
+        "cell_pos": np.asarray(params["cell_pos"], dtype=np.float32).ravel().tolist(),
         "board_blocks": [
             {
                 "ln1": _export_ln(b["ln1"]),
-                "row_mix": np.asarray(b["row_mix"], dtype=np.float32)
-                .ravel()
-                .tolist(),
-                "col_mix": np.asarray(b["col_mix"], dtype=np.float32)
-                .ravel()
-                .tolist(),
-                "clr_mix": np.asarray(b["clr_mix"], dtype=np.float32)
-                .ravel()
-                .tolist(),
+                "row_mix": np.asarray(b["row_mix"], dtype=np.float32).ravel().tolist(),
+                "col_mix": np.asarray(b["col_mix"], dtype=np.float32).ravel().tolist(),
+                "clr_mix": np.asarray(b["clr_mix"], dtype=np.float32).ravel().tolist(),
                 "mix_proj": _export_linear(b["mix_proj"]),
                 "ln2": _export_ln(b["ln2"]),
                 "ff1": _export_linear(b["ff1"]),
@@ -537,9 +510,7 @@ def export_triaxial_json(params, num_heads: int = 4) -> str:
         "fac2": _export_linear(params["fac2"]),
         "center_enc": _export_linear(params["center_enc"]),
         "table_proj": _export_linear(params["table_proj"]),
-        "slot_emb": np.asarray(params["slot_emb"], dtype=np.float32)
-        .ravel()
-        .tolist(),
+        "slot_emb": np.asarray(params["slot_emb"], dtype=np.float32).ravel().tolist(),
         "fuse_tok": _export_linear(params["fuse_tok"]),
         "attn_blocks": [
             {
@@ -670,9 +641,15 @@ def save_progress_plot(log_path: Path, out_png: Path, eval_sims: int) -> None:
         return
     xs = [r["iter"] for r in recs]
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 4.6))
-    ax1.plot(xs, [r["wr_2p"] * 100 for r in recs], marker="o", label="2p WR (50% parity)")
-    ax1.plot(xs, [r["wr_3p"] * 100 for r in recs], marker="s", label="3p WR (33.3% parity)")
-    ax1.plot(xs, [r["wr_4p"] * 100 for r in recs], marker="^", label="4p WR (25% parity)")
+    ax1.plot(
+        xs, [r["wr_2p"] * 100 for r in recs], marker="o", label="2p WR (50% parity)"
+    )
+    ax1.plot(
+        xs, [r["wr_3p"] * 100 for r in recs], marker="s", label="3p WR (33.3% parity)"
+    )
+    ax1.plot(
+        xs, [r["wr_4p"] * 100 for r in recs], marker="^", label="4p WR (25% parity)"
+    )
     ax1.axhline(50.0, ls="--", color="C0", alpha=0.3)
     ax1.axhline(33.3, ls="--", color="C1", alpha=0.3)
     ax1.axhline(25.0, ls="--", color="C2", alpha=0.3)
@@ -705,7 +682,7 @@ def verify_rust_jax_parity() -> None:
     params = init_triaxial_pv_net(jax.random.PRNGKey(42))
     print(f"TriAxialPolicyValueNet params: {count_params(params):,}")
     spec_json = export_triaxial_json(params)
-    print(f"Exported JSON size: {len(spec_json)/1024:.1f} KB")
+    print(f"Exported JSON size: {len(spec_json) / 1024:.1f} KB")
 
     # Collect 12 real 2p/3p/4p mid-round states via collect_imitation_data
     agents = [BlauAgent(0)] * 4
@@ -718,9 +695,9 @@ def verify_rust_jax_parity() -> None:
     j_logits, j_margins, j_wlogits, _, _ = apply_triaxial_pv_net(
         params, jnp.asarray(x_raw)
     )
-    present = (
-        jnp.asarray(x_raw)[:, : 4 * RAW_PLAYER_DIM].reshape(-1, 4, RAW_PLAYER_DIM)[:, :, 0]
-    )
+    present = jnp.asarray(x_raw)[:, : 4 * RAW_PLAYER_DIM].reshape(
+        -1, 4, RAW_PLAYER_DIM
+    )[:, :, 0]
     j_wprobs = jax.nn.softmax(jnp.where(present > 0.5, j_wlogits, -1e9), axis=-1)
 
     # Rust forward
@@ -732,8 +709,12 @@ def verify_rust_jax_parity() -> None:
     max_pol_err = float(np.max(np.abs(np.asarray(j_logits) - r_logits)))
     # Compare active player slots only for margins & win_probs
     active_m = np.asarray(present) > 0.5
-    max_wp_err = float(np.max(np.abs(np.asarray(j_wprobs)[active_m] - r_wprobs[active_m])))
-    max_mg_err = float(np.max(np.abs(np.asarray(j_margins)[active_m] - r_margins[active_m])))
+    max_wp_err = float(
+        np.max(np.abs(np.asarray(j_wprobs)[active_m] - r_wprobs[active_m]))
+    )
+    max_mg_err = float(
+        np.max(np.abs(np.asarray(j_margins)[active_m] - r_margins[active_m]))
+    )
     print(
         f"Max abs diff (Rust vs JAX) across {len(x_raw)} real 2p/3p/4p states:\n"
         f"  policy_logits: {max_pol_err:.2e}\n"
@@ -756,7 +737,7 @@ def verify_rust_jax_parity() -> None:
     dt = time.perf_counter() - t0
     print(
         f"Parallel Gumbel MCTS self-play (32 sims, 8 cores): "
-        f"48 games ({len(sp[0])} turns) in {dt:.2f}s ({48/dt:.1f} games/s)"
+        f"48 games ({len(sp[0])} turns) in {dt:.2f}s ({48 / dt:.1f} games/s)"
     )
 
 
@@ -819,7 +800,9 @@ def measure_ms_per_move(spec_json: str, num_sims: int) -> float:
     return 1000.0 * (time.perf_counter() - t0) / max(1, moves)
 
 
-def make_trainer(params, lr: float, weight_decay: float, total_steps: int, ema_decay: float = 0.996):
+def make_trainer(
+    params, lr: float, weight_decay: float, total_steps: int, ema_decay: float = 0.996
+):
     sched = optax.warmup_cosine_decay_schedule(
         init_value=lr * 0.1,
         peak_value=lr,
@@ -836,20 +819,24 @@ def make_trainer(params, lr: float, weight_decay: float, total_steps: int, ema_d
 
     def loss_fn(p, x_raw, legal, pi_t, win_t, mg_t, rd_t, bon_t):
         logits, margins, win_logits, rd_p, bon_p = apply_triaxial_pv_net(p, x_raw)
-        present = (
-            x_raw[:, : 4 * RAW_PLAYER_DIM].reshape(-1, 4, RAW_PLAYER_DIM)[:, :, 0]
-        )  # (B, 4)
+        present = x_raw[:, : 4 * RAW_PLAYER_DIM].reshape(-1, 4, RAW_PLAYER_DIM)[
+            :, :, 0
+        ]  # (B, 4)
         n_active = jnp.maximum(jnp.sum(present, axis=-1), 1.0)
 
         # 1. Policy cross-entropy over legal actions
         masked_logits = jnp.where(legal > 0.5, logits, -1e9)
         log_probs = jax.nn.log_softmax(masked_logits, axis=-1)
-        loss_pol = -jnp.mean(jnp.sum(pi_t * jnp.where(legal > 0.5, log_probs, 0.0), axis=-1))
+        loss_pol = -jnp.mean(
+            jnp.sum(pi_t * jnp.where(legal > 0.5, log_probs, 0.0), axis=-1)
+        )
 
         # 2. Multi-player winner distribution cross-entropy (active players)
         masked_wl = jnp.where(present > 0.5, win_logits, -1e9)
         log_wp = jax.nn.log_softmax(masked_wl, axis=-1)
-        loss_win = -jnp.mean(jnp.sum(win_t * jnp.where(present > 0.5, log_wp, 0.0), axis=-1))
+        loss_win = -jnp.mean(
+            jnp.sum(win_t * jnp.where(present > 0.5, log_wp, 0.0), axis=-1)
+        )
 
         # 3. Multi-player margin Huber loss (scaled by /10 so balanced with CE losses)
         mg_err = optax.huber_loss(margins, mg_t, delta=10.0) * present
@@ -861,13 +848,20 @@ def make_trainer(params, lr: float, weight_decay: float, total_steps: int, ema_d
         bon_err = optax.huber_loss(bon_p, bon_t, delta=8.0) * present
         loss_bon = jnp.mean(jnp.sum(bon_err, axis=-1) / n_active)
 
-        total = loss_pol + 1.5 * loss_win + 0.15 * loss_mg + 0.04 * loss_rd + 0.04 * loss_bon
+        total = (
+            loss_pol
+            + 1.5 * loss_win
+            + 0.15 * loss_mg
+            + 0.04 * loss_rd
+            + 0.04 * loss_bon
+        )
         # Top-1 policy accuracy & margin RMSE for logging
         pred_a = jnp.argmax(masked_logits, axis=-1)
         targ_a = jnp.argmax(pi_t, axis=-1)
         top1 = jnp.mean((pred_a == targ_a).astype(jnp.float32))
         mg_rmse = jnp.sqrt(
-            jnp.sum(((margins - mg_t) ** 2) * present) / jnp.maximum(jnp.sum(present), 1.0)
+            jnp.sum(((margins - mg_t) ** 2) * present)
+            / jnp.maximum(jnp.sum(present), 1.0)
         )
         return total, (loss_pol, loss_win, mg_rmse, top1)
 
@@ -991,9 +985,7 @@ def main() -> None:
 
     def excess_wr(ev: dict) -> float:
         return (
-            (ev["wr_2p"] - 0.5)
-            + (ev["wr_3p"] - 1.0 / 3.0)
-            + (ev["wr_4p"] - 0.25)
+            (ev["wr_2p"] - 0.5) + (ev["wr_3p"] - 1.0 / 3.0) + (ev["wr_4p"] - 0.25)
         ) / 3.0
 
     if args.bootstrap_chunks > 0 and args.bootstrap_games > 0:
@@ -1019,7 +1011,7 @@ def main() -> None:
             t_tr = time.perf_counter() - t1
             print(
                 f"  [bootstrap {c}/{args.bootstrap_chunks}] +{len(batch['n']):,} turns "
-                f"(col={t_col:.1f}s tr={t_tr:.1f}s) | pol_ce={l_pol:.3f} top1={top1*100:.1f}% "
+                f"(col={t_col:.1f}s tr={t_tr:.1f}s) | pol_ce={l_pol:.3f} top1={top1 * 100:.1f}% "
                 f"win_ce={l_win:.3f} mg_rmse={mg_rmse:.2f}",
                 flush=True,
             )
@@ -1031,7 +1023,7 @@ def main() -> None:
             t_tr = time.perf_counter() - t1
             print(
                 f"  [bootstrap pass {p_idx}/{args.bootstrap_passes}] {len(buf['n']):,} turns "
-                f"(tr={t_tr:.1f}s) | pol_ce={l_pol:.3f} top1={top1*100:.1f}% "
+                f"(tr={t_tr:.1f}s) | pol_ce={l_pol:.3f} top1={top1 * 100:.1f}% "
                 f"win_ce={l_win:.3f} mg_rmse={mg_rmse:.2f}",
                 flush=True,
             )
@@ -1048,16 +1040,14 @@ def main() -> None:
             (ckpt_dir / "best.json").write_text(spec_bs)
         print(
             f"  [bootstrap eval vs Tier6 | {args.eval_sims} sims = {ms_mv:.1f}ms/mv] "
-            f"2p={ev['wr_2p']*100:.1f}% ({ev['mg_2p']:+.2f}) | "
-            f"3p={ev['wr_3p']*100:.1f}% ({ev['mg_3p']:+.2f}) | "
-            f"4p={ev['wr_4p']*100:.1f}% ({ev['mg_4p']:+.2f})",
+            f"2p={ev['wr_2p'] * 100:.1f}% ({ev['mg_2p']:+.2f}) | "
+            f"3p={ev['wr_3p'] * 100:.1f}% ({ev['mg_3p']:+.2f}) | "
+            f"4p={ev['wr_4p'] * 100:.1f}% ({ev['mg_4p']:+.2f})",
             flush=True,
         )
         with log_path.open("a") as f:
             f.write(json.dumps({"phase": "bootstrap", "iter": 0, **ev}) + "\n")
-        save_progress_plot(
-            log_path, args.state_dir / "az_progress.png", args.eval_sims
-        )
+        save_progress_plot(log_path, args.state_dir / "az_progress.png", args.eval_sims)
 
     # Phase 2: Iterative Gumbel AlphaZero Self-Play RL!
     print(
@@ -1086,7 +1076,7 @@ def main() -> None:
         msg = (
             f"  [az iter {it:02d}/{args.rl_iters}] +{len(sp_batch['n']):,} turns "
             f"buf={len(buf['n']):,} (sp={t_sp:.1f}s tr={t_tr:.1f}s) | "
-            f"pol_ce={l_pol:.3f} top1={top1*100:.1f}% win_ce={l_win:.3f} mg_rmse={mg_rmse:.2f}"
+            f"pol_ce={l_pol:.3f} top1={top1 * 100:.1f}% win_ce={l_win:.3f} mg_rmse={mg_rmse:.2f}"
         )
         rec = {
             "phase": "rl",
@@ -1111,9 +1101,9 @@ def main() -> None:
             rec.update(ev)
             star = " *BEST*" if is_best else ""
             msg += (
-                f" || vs T6: 2p={ev['wr_2p']*100:.1f}%({ev['mg_2p']:+.1f}) "
-                f"3p={ev['wr_3p']*100:.1f}%({ev['mg_3p']:+.1f}) "
-                f"4p={ev['wr_4p']*100:.1f}%({ev['mg_4p']:+.1f}){star}"
+                f" || vs T6: 2p={ev['wr_2p'] * 100:.1f}%({ev['mg_2p']:+.1f}) "
+                f"3p={ev['wr_3p'] * 100:.1f}%({ev['mg_3p']:+.1f}) "
+                f"4p={ev['wr_4p'] * 100:.1f}%({ev['mg_4p']:+.1f}){star}"
             )
         print(msg, flush=True)
         with log_path.open("a") as f:
@@ -1123,9 +1113,7 @@ def main() -> None:
                 log_path, args.state_dir / "az_progress.png", args.eval_sims
             )
 
-    save_progress_plot(
-        log_path, args.state_dir / "az_progress.png", args.eval_sims
-    )
+    save_progress_plot(log_path, args.state_dir / "az_progress.png", args.eval_sims)
 
 
 if __name__ == "__main__":

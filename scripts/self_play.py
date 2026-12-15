@@ -37,9 +37,7 @@ def main():
             )
         return BlauAgent(level)
 
-    agents = [
-        make_agent(args.test_level, args.test_model, args.test_sims)
-    ] + [
+    agents = [make_agent(args.test_level, args.test_model, args.test_sims)] + [
         make_agent(args.base_level, args.base_model, args.base_sims)
         for _ in range(args.num_players - 1)
     ]
@@ -88,7 +86,8 @@ def main():
                 mode="approx",
             ).pvalue
             for name in agent_names[1:]
-        ], dtype=float
+        ],
+        dtype=float,
     )
     print("\np-Values:", p_values)
     if (p_values < 0.05).all():

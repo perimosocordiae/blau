@@ -1,5 +1,5 @@
 from setuptools import setup
-from setuptools_rust import RustExtension, Binding
+from setuptools_rust import Binding, RustExtension
 
 setup(
     name="blau",
@@ -12,5 +12,5 @@ setup(
             "blau.blau", debug=False, binding=Binding.PyO3, features=["pyo3"]
         ),
     ],
-    package_data=dict(blau=["blau.pyi"]),
+    package_data={"blau": ["blau.pyi"]},
 )

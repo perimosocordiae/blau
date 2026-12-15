@@ -1,7 +1,6 @@
 RAW_STATE_DIM: int
 ACTION_SPACE: int
 
-
 class BlauMove:
     @property
     def factory_idx(self) -> int: ...
@@ -9,10 +8,7 @@ class BlauMove:
     def color(self) -> int: ...
     @property
     def working_row(self) -> int: ...
-    def __init__(
-        self, factory_idx: int, cidx: int, working_row: int
-    ) -> None: ...
-
+    def __init__(self, factory_idx: int, cidx: int, working_row: int) -> None: ...
 
 class BlauState:
     @property
@@ -26,7 +22,6 @@ class BlauState:
     def is_finished(self) -> bool: ...
     def terminal_margin(self, player_idx: int) -> float: ...
 
-
 class BlauAgent:
     def __init__(self, difficulty: int) -> None: ...
     @staticmethod
@@ -34,22 +29,17 @@ class BlauAgent:
         spec_json: str,
         num_sims: int = 64,
         c_puct: float = 1.25,
-    ) -> "BlauAgent": ...
+    ) -> BlauAgent: ...
     def choose_action(self, game: BlauState) -> BlauMove: ...
-
 
 def play_matchups(
     matchups: list[list[BlauAgent]],
     num_threads: int | None = None,
 ) -> tuple[list[list[int]], list[list[float]]]: ...
-
-
 def triaxial_eval_raw(
     spec_json: str,
     raw_flat: list[float],
 ) -> tuple[list[float], list[float], list[float]]: ...
-
-
 def collect_imitation_data(
     matchups: list[list[BlauAgent]],
     num_threads: int | None = None,
@@ -63,8 +53,6 @@ def collect_imitation_data(
     list[float],
     list[float],
 ]: ...
-
-
 def play_alphazero_selfplay(
     spec_json: str,
     num_games: int,
