@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import scipy.stats as st
 
-from blau import BlauAgent, BlauState
+from blau import BlauAgent, play_matchups
 
 
 def main():
@@ -22,6 +22,7 @@ def main():
     ap.add_argument("--test_model", type=Path, default=None)
     ap.add_argument("--base_sims", type=int, default=64)
     ap.add_argument("--test_sims", type=int, default=64)
+    ap.add_argument("--num_threads", type=int, default=None)
     args = ap.parse_args()
 
     def make_agent(
@@ -42,7 +43,7 @@ def main():
     ]
     agent_names = ["Test", "B", "C", "D"][: args.num_players]
 
-    scores = play_games(agents, agent_names, args.num_games)
+    scores = play_games(agents, agent_names, args.num_games, args.num_threads)
     print("Per game scoring")
     print(scores.describe())
     if args.plot:
@@ -121,23 +122,13 @@ def main():
 
 
 def play_games(
-    agents: list[BlauAgent], agent_names: list[str], num_games: int
+    agents: list[BlauAgent],
+    agent_names: list[str],
+    num_games: int,
+    num_threads: int | None = None,
 ) -> pd.DataFrame:
-    agent_scores: dict[str, list[int]] = {n: [] for n in agent_names}
-    for _ in range(num_games):
-        game = BlauState(agent_names)
-        while True:
-            game.start_round()
-            while True:
-                ai = agents[game.curr_player_idx]
-                move = ai.choose_action(game)
-                if game.do_move(move):
-                    break
-            if game.finish_round():
-                break
-        for name, score in game.players():
-            agent_scores[name].append(score)
-    return pd.DataFrame(agent_scores)
+    scores, _ = play_matchups([agents] * num_games, num_threads=num_threads)
+    return pd.DataFrame(scores, columns=agent_names)
 
 
 def _elo_expected(rating_a: float, rating_b: float) -> float:
