@@ -8,6 +8,4 @@ __pycache__
 Cargo.lock
 uv.lock
 *.egg-info
-/blau/*.so
-/blau/*.pyd
 /az_runs

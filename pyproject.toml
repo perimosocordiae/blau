@@ -17,6 +17,7 @@ self-play = [
     "matplotlib",
     "numpy",
     "pandas",
+    "pyqt6",
     "scipy",
 ]
 train = [
@@ -27,7 +28,6 @@ train = [
 ]
 
 [tool.maturin]
-module-name = "blau.blau"
 features = ["pyo3"]
 profile = "release"
 include = [{ path = "models/triaxial_winner.bin", format = "sdist" }]
@@ -36,6 +36,7 @@ include = [{ path = "models/triaxial_winner.bin", format = "sdist" }]
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "Cargo.toml" },
+    { file = "blau.pyi" },
     { file = "src/**/*.rs" },
     { file = "models/**" },
 ]

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Pure-Raw Tri-Axial Gumbel AlphaZero training for Blau.
 
 Rust (`src/agent/triaxial_net.rs`, `src/agent/mcts.rs`) handles all game logic, raw state

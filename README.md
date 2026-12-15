@@ -13,13 +13,7 @@ Test the Rust code:
 cargo test
 ```
 
-Python workflows use [`uv`](https://docs.astral.sh/uv/), which builds the PyO3 Rust extension automatically:
-
-Build and install the Python package into `.venv`:
-
-```sh
-uv sync
-```
+Python workflows use [`uv`](https://docs.astral.sh/uv/), which creates `.venv` and builds the PyO3 Rust extension automatically on `uv run` (or run `uv sync` to set up `.venv` directly):
 
 Run the self-play evaluation script:
 
