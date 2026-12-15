@@ -104,7 +104,7 @@ def main():
         elos[i + 1] = elos[i] + update_elos(elos[i], s, k)
         k = max(0.99 * k, 1)
     print("\nFinal Elo ratings:")
-    for elo, name in sorted(zip(elos[-1], agent_names), reverse=True):
+    for elo, name in sorted(zip(elos[-1], agent_names, strict=True), reverse=True):
         print(f"{name}: {elo:.2f}")
     if args.plot:
         lines = axes[2].plot(elos)

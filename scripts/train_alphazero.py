@@ -686,9 +686,8 @@ def verify_rust_jax_parity() -> None:
     # Collect 12 real 2p/3p/4p mid-round states via collect_imitation_data
     agents = [BlauAgent(0)] * 4
     ms = [agents[:2], agents[:3], agents[:4]]
-    n_p, raw_flat, _, _, _, _, _, _ = collect_imitation_data(ms)
+    _, raw_flat, _, _, _, _, _, _ = collect_imitation_data(ms)
     x_raw = np.asarray(raw_flat, dtype=np.float32).reshape(-1, RAW_STATE_DIM)[:24]
-    n_arr = np.frombuffer(n_p, dtype=np.uint8)[:24]
 
     # JAX forward
     j_logits, j_margins, j_wlogits, _, _ = apply_triaxial_pv_net(
@@ -773,7 +772,9 @@ def eval_vs_tier6(spec_json: str, num_sims: int = 64, games_per_n: int = 60) -> 
             matchups.append(seats)
             az_seats.append(seat)
         _, mgs = play_matchups(matchups)
-        ms = np.array([m[s] for m, s in zip(mgs, az_seats)], dtype=np.float64)
+        ms = np.array(
+            [m[s] for m, s in zip(mgs, az_seats, strict=True)], dtype=np.float64
+        )
         wr = float((np.sum(ms > 0) + 0.5 * np.sum(ms == 0)) / len(ms))
         out[f"wr_{n}p"] = wr
         out[f"mg_{n}p"] = float(np.mean(ms))
@@ -941,7 +942,7 @@ def main() -> None:
 
     buf: dict[str, np.ndarray] | None = None
 
-    def append_buf(new_b: dict[str, np.ndarray]):
+    def append_buf(new_b: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         nonlocal buf
         if buf is None:
             buf = new_b
@@ -951,6 +952,7 @@ def main() -> None:
         if len(buf["n"]) > args.replay_cap:
             for k in buf:
                 buf[k] = buf[k][-args.replay_cap :]
+        return buf
 
     def train_steps(data_src: dict[str, np.ndarray], n_steps: int):
         nonlocal params, ema_params, opt_state
@@ -1015,6 +1017,7 @@ def main() -> None:
                 flush=True,
             )
 
+        assert buf is not None
         for p_idx in range(2, args.bootstrap_passes + 1):
             t1 = time.perf_counter()
             steps = max(1, len(buf["n"]) // args.batch_size)
@@ -1066,15 +1069,15 @@ def main() -> None:
             )
         )
         t_sp = time.perf_counter() - t0
-        append_buf(sp_batch)
+        cur_buf = append_buf(sp_batch)
 
         t1 = time.perf_counter()
-        l_pol, l_win, mg_rmse, top1 = train_steps(buf, args.train_steps_per_iter)
+        l_pol, l_win, mg_rmse, top1 = train_steps(cur_buf, args.train_steps_per_iter)
         t_tr = time.perf_counter() - t1
 
         msg = (
             f"  [az iter {it:02d}/{args.rl_iters}] +{len(sp_batch['n']):,} turns "
-            f"buf={len(buf['n']):,} (sp={t_sp:.1f}s tr={t_tr:.1f}s) | "
+            f"buf={len(cur_buf['n']):,} (sp={t_sp:.1f}s tr={t_tr:.1f}s) | "
             f"pol_ce={l_pol:.3f} top1={top1 * 100:.1f}% win_ce={l_win:.3f} mg_rmse={mg_rmse:.2f}"
         )
         rec = {
