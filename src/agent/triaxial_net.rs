@@ -1771,57 +1771,275 @@ mod tests {
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
+    fn assert_outputs_bit_eq(a: &PolicyValueOutput, b: &PolicyValueOutput) {
+        for (i, (&x, &y)) in
+            a.policy_logits.iter().zip(&b.policy_logits).enumerate()
+        {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "policy_logits[{i}] mismatch: {x} vs {y}"
+            );
+        }
+        for i in 0..4 {
+            assert_eq!(
+                a.win_probs[i].to_bits(),
+                b.win_probs[i].to_bits(),
+                "win_probs[{i}] mismatch"
+            );
+            assert_eq!(
+                a.margins[i].to_bits(),
+                b.margins[i].to_bits(),
+                "margins[{i}] mismatch"
+            );
+        }
+    }
+
+    /// Plays `gs` to the end of its current round and calls `finish_round()`.
+    fn play_to_post_round(gs: &mut GameState) -> bool {
+        loop {
+            let mv = gs.canonical_legal_actions()[0].1;
+            if gs.take_turn(&mv).unwrap() {
+                break;
+            }
+        }
+        gs.finish_round().unwrap()
+    }
+
     #[test]
-    fn embedded_triaxial_binary_roundtrip_and_legal_only_parity() {
+    fn embedded_triaxial_binary_roundtrip_and_malformed_rejection() {
         let embedded = include_bytes!("../../models/triaxial_winner.bin");
         let net = default_triaxial_net();
-        assert_eq!(net.to_bytes(), embedded);
+        let bytes = net.to_bytes();
+        assert_eq!(bytes, embedded);
+
+        // Lossless binary & JSON round-trip produce bit-identical inference outputs.
+        let from_bin = TriAxialNet::from_bytes(&bytes).unwrap();
+        let json = serde_json::to_string(&*net).unwrap();
+        let from_json = TriAxialNet::from_json(&json).unwrap();
+        assert_eq!(from_json.to_bytes(), embedded);
 
         let mut rng = ChaCha8Rng::seed_from_u64(42);
+        // Full-factory 4p state (all 9 factories populated) + post-round empty-table state.
+        let mut gs4 =
+            GameState::new(&["P0", "P1", "P2", "P3"], &mut rng).unwrap();
+        gs4.start_round();
+        assert_outputs_bit_eq(
+            &net.evaluate_game(&gs4),
+            &from_bin.evaluate_game(&gs4),
+        );
+        assert_outputs_bit_eq(
+            &net.evaluate_game(&gs4),
+            &from_json.evaluate_game(&gs4),
+        );
+
+        let done = play_to_post_round(&mut gs4);
+        assert!(!done);
+        let raw_post = extract_raw_state(&gs4, gs4.start_player_idx());
+        assert_outputs_bit_eq(
+            &net.evaluate_raw(&raw_post),
+            &from_bin.evaluate_raw(&raw_post),
+        );
+
+        // Malformed binary payloads must return Err cleanly.
+        assert!(TriAxialNet::from_bytes(&bytes[..3]).is_err());
+        assert!(TriAxialNet::from_bytes(&bytes[..bytes.len() - 4]).is_err());
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert!(TriAxialNet::from_bytes(&bad_magic).is_err());
+        let mut bad_ver = bytes.clone();
+        bad_ver[4..8].copy_from_slice(&99u32.to_le_bytes());
+        assert!(TriAxialNet::from_bytes(&bad_ver).is_err());
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(TriAxialNet::from_bytes(&trailing).is_err());
+    }
+
+    #[test]
+    fn full_factory_mid_round_and_post_round_modes_scratch_and_simd_parity() {
+        let net = default_triaxial_net();
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let mut shared_scratch = net.new_scratch();
+
         for n in [2usize, 3, 4] {
             let names: Vec<String> = (0..n).map(|i| format!("P{i}")).collect();
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
             let mut gs = GameState::new(&refs, &mut rng).unwrap();
             gs.start_round();
 
-            let mut scratch = net.new_scratch();
-            let full = net.evaluate_game_with_policy_mode(
-                &gs,
-                &mut scratch,
-                PolicyMode::Full,
-            );
-            let legal = gs.canonical_legal_actions();
-            let partial = net.evaluate_game_with_policy_mode(
-                &gs,
-                &mut scratch,
-                PolicyMode::LegalOnly(&legal),
-            );
-            let val_only = net.evaluate_game_with_policy_mode(
-                &gs,
-                &mut scratch,
-                PolicyMode::None,
+            // 1. Full-factory opening state (5 / 7 / 9 full factories).
+            let expected_facs = 2 * n + 1;
+            let ct = gs.canonical_table_and_bags();
+            assert_eq!(ct.num_nonempty, expected_facs);
+            assert_eq!(
+                ct.factories[..expected_facs]
+                    .iter()
+                    .flat_map(|f| f.iter())
+                    .map(|&c| c as usize)
+                    .sum::<usize>(),
+                expected_facs * 4
             );
 
-            let wp_sum: f32 = full.win_probs[..n].iter().sum();
-            assert!((wp_sum - 1.0).abs() < 1e-5, "win_probs sum = {wp_sum}");
-            for p in 0..n {
-                assert!(
-                    (full.win_probs[p] - partial.win_probs[p]).abs() < 1e-6
-                );
-                assert!(
-                    (full.win_probs[p] - val_only.win_probs[p]).abs() < 1e-6
-                );
-                assert!((full.margins[p] - partial.margins[p]).abs() < 1e-5);
-                assert!((full.margins[p] - val_only.margins[p]).abs() < 1e-5);
+            // 2. Advance a few turns for a mid-round state, then finish round for post-round.
+            let mut gs_mid = gs.clone();
+            for _ in 0..3 {
+                let mv = gs_mid.canonical_legal_actions()[0].1;
+                if gs_mid.take_turn(&mv).unwrap() {
+                    break;
+                }
             }
-            for &(aid, _) in &legal {
+            let mut gs_post = gs_mid.clone();
+            assert!(!play_to_post_round(&mut gs_post));
+
+            for (label, raw, legal_opt) in [
+                (
+                    "full-factory",
+                    extract_raw_state(&gs, gs.curr_player_idx),
+                    Some(gs.canonical_legal_actions()),
+                ),
+                (
+                    "mid-round",
+                    extract_raw_state(&gs_mid, gs_mid.curr_player_idx),
+                    Some(gs_mid.canonical_legal_actions()),
+                ),
+                (
+                    "post-round",
+                    extract_raw_state(&gs_post, gs_post.start_player_idx()),
+                    None,
+                ),
+            ] {
+                if legal_opt.is_none() {
+                    let table_start = 4 * RAW_PLAYER_DIM;
+                    assert!(
+                        raw[table_start..table_start + 51]
+                            .iter()
+                            .all(|&v| v == 0.0),
+                        "{n}p {label}: table must be empty"
+                    );
+                    assert_eq!(raw[58], 1.0, "{n}p {label}: slot 0 is start");
+                }
+
+                // Fresh scratch vs reused shared scratch must be bit-identical.
+                let fresh = net.evaluate_raw(&raw);
+                let reused =
+                    net.evaluate_raw_with_scratch(&raw, &mut shared_scratch);
+                assert_outputs_bit_eq(&fresh, &reused);
+
+                let wp_sum: f32 = fresh.win_probs[..n].iter().sum();
                 assert!(
-                    (full.policy_logits[aid] - partial.policy_logits[aid])
-                        .abs()
-                        < 1e-5
+                    (wp_sum - 1.0).abs() < 1e-5,
+                    "{n}p {label}: win_probs sum = {wp_sum}"
                 );
+
+                // PolicyMode::None matches value outputs.
+                let val_only = net.evaluate_raw_with_policy_mode(
+                    &raw,
+                    &mut shared_scratch,
+                    PolicyMode::None,
+                );
+                for p in 0..n {
+                    assert!(
+                        (fresh.win_probs[p] - val_only.win_probs[p]).abs()
+                            < 1e-6
+                    );
+                    assert!(
+                        (fresh.margins[p] - val_only.margins[p]).abs() < 1e-5
+                    );
+                }
+
+                // PolicyMode::LegalOnly matches PolicyMode::Full on all legal actions.
+                if let Some(legal) = legal_opt {
+                    let partial = net.evaluate_raw_with_policy_mode(
+                        &raw,
+                        &mut shared_scratch,
+                        PolicyMode::LegalOnly(&legal),
+                    );
+                    for p in 0..n {
+                        assert!(
+                            (fresh.win_probs[p] - partial.win_probs[p]).abs()
+                                < 1e-6
+                        );
+                        assert!(
+                            (fresh.margins[p] - partial.margins[p]).abs()
+                                < 1e-5
+                        );
+                    }
+                    for &(aid, _) in &legal {
+                        assert!(
+                            (fresh.policy_logits[aid]
+                                - partial.policy_logits[aid])
+                                .abs()
+                                < 1e-5
+                        );
+                    }
+                }
+
+                // Scalar vs AVX2+FMA parity check.
+                let mut scalar_scratch = net.new_scratch();
+                let scalar_out = net.evaluate_raw_core::<false>(
+                    &raw,
+                    &mut scalar_scratch,
+                    PolicyMode::Full,
+                );
+                for i in 0..ACTION_SPACE {
+                    assert!(
+                        (fresh.policy_logits[i] - scalar_out.policy_logits[i])
+                            .abs()
+                            < 1e-4,
+                        "{n}p {label}: SIMD vs scalar logit[{i}] diff"
+                    );
+                }
+                for p in 0..n {
+                    assert!(
+                        (fresh.win_probs[p] - scalar_out.win_probs[p]).abs()
+                            < 1e-5
+                    );
+                    assert!(
+                        (fresh.margins[p] - scalar_out.margins[p]).abs() < 1e-4
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn factory_permutation_transposition_invariance() {
+        let net = default_triaxial_net();
+        let mut rng = ChaCha8Rng::seed_from_u64(99);
+        let mut gs =
+            GameState::new(&["P0", "P1", "P2", "P3"], &mut rng).unwrap();
+        gs.start_round();
+
+        // Reverse and rotate factory order in JSON wire representation
+        // (comparing two JSON-deserialized states so `#[serde(skip)]` tile_bag matches).
+        let json_str = serde_json::to_string(&gs).unwrap();
+        let gs_base: GameState = serde_json::from_str(&json_str).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let facs = v["factories"].as_array_mut().unwrap();
+        facs.reverse();
+        facs.rotate_left(3);
+        let gs_perm: GameState = serde_json::from_value(v).unwrap();
+
+        let raw_orig = extract_raw_state(&gs_base, gs_base.curr_player_idx);
+        let raw_perm = extract_raw_state(&gs_perm, gs_perm.curr_player_idx);
+        assert_eq!(raw_orig, raw_perm);
+
+        assert_outputs_bit_eq(
+            &net.evaluate_game(&gs_base),
+            &net.evaluate_game(&gs_perm),
+        );
+
+        let acts_orig: Vec<usize> = gs_base
+            .canonical_legal_actions()
+            .into_iter()
+            .map(|(aid, _)| aid)
+            .collect();
+        let acts_perm: Vec<usize> = gs_perm
+            .canonical_legal_actions()
+            .into_iter()
+            .map(|(aid, _)| aid)
+            .collect();
+        assert_eq!(acts_orig, acts_perm);
     }
 
     #[test]

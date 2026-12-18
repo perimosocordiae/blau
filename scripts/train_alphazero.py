@@ -303,7 +303,9 @@ def apply_triaxial_pv_net(params, x_raw, num_heads: int = 4):
     f_h = jax.nn.gelu(apply_linear(params["fac1"], facs))
     f_h = jax.nn.gelu(apply_linear(params["fac2"], f_h)) * fac_mask  # (B, 9, d_fac)
     f_sum = jnp.sum(f_h, axis=1) / 4.0
-    f_max = jnp.max(jnp.where(fac_mask > 0.5, f_h, 0.0), axis=1)
+    f_max = jnp.maximum(
+        jnp.max(jnp.where(fac_mask > 0.5, f_h, 0.0), axis=1), 0.0
+    )
     table_tail = x_raw[:, fac_start + 45 :]
     table_emb = jax.nn.gelu(
         apply_linear(
@@ -676,18 +678,108 @@ def save_progress_plot(log_path: Path, out_png: Path, eval_sims: int) -> None:
 # -------------------- Parity & Latency Verification --------------------
 
 
+def compute_az_loss(p, x_raw, legal, pi_t, win_t, mg_t, rd_t, bon_t):
+    logits, margins, win_logits, rd_p, bon_p = apply_triaxial_pv_net(p, x_raw)
+    present = x_raw[:, : 4 * RAW_PLAYER_DIM].reshape(-1, 4, RAW_PLAYER_DIM)[
+        :, :, 0
+    ]  # (B, 4)
+    n_active = jnp.maximum(jnp.sum(present, axis=-1), 1.0)
+
+    # Mask out value-only post-round samples (legal_mask all zeros) from policy & round-delta losses.
+    has_pol = (jnp.sum(legal, axis=-1) > 0.5).astype(jnp.float32)  # (B,)
+    pol_denom = jnp.maximum(jnp.sum(has_pol), 1.0)
+
+    # 1. Policy cross-entropy over legal actions
+    masked_logits = jnp.where(legal > 0.5, logits, -1e9)
+    log_probs = jax.nn.log_softmax(masked_logits, axis=-1)
+    pol_ce_ex = -jnp.sum(
+        pi_t * jnp.where(legal > 0.5, log_probs, 0.0), axis=-1
+    )
+    loss_pol = jnp.sum(pol_ce_ex * has_pol) / pol_denom
+
+    # 2. Multi-player winner distribution cross-entropy (active players)
+    masked_wl = jnp.where(present > 0.5, win_logits, -1e9)
+    log_wp = jax.nn.log_softmax(masked_wl, axis=-1)
+    loss_win = -jnp.mean(
+        jnp.sum(win_t * jnp.where(present > 0.5, log_wp, 0.0), axis=-1)
+    )
+
+    # 3. Multi-player margin Huber loss (scaled by /10 so balanced with CE losses)
+    mg_err = optax.huber_loss(margins, mg_t, delta=10.0) * present
+    loss_mg = jnp.mean(jnp.sum(mg_err, axis=-1) / n_active)
+
+    # 4. KataGo auxiliary heads (round delta on mid-round turns + final bonuses on all states)
+    rd_err = optax.huber_loss(rd_p, rd_t, delta=8.0) * present
+    loss_rd = jnp.sum((jnp.sum(rd_err, axis=-1) / n_active) * has_pol) / pol_denom
+    bon_err = optax.huber_loss(bon_p, bon_t, delta=8.0) * present
+    loss_bon = jnp.mean(jnp.sum(bon_err, axis=-1) / n_active)
+
+    total = (
+        loss_pol
+        + 1.5 * loss_win
+        + 0.15 * loss_mg
+        + 0.04 * loss_rd
+        + 0.04 * loss_bon
+    )
+    # Top-1 policy accuracy (mid-round states only) & margin RMSE for logging
+    pred_a = jnp.argmax(masked_logits, axis=-1)
+    targ_a = jnp.argmax(pi_t, axis=-1)
+    top1 = jnp.sum((pred_a == targ_a).astype(jnp.float32) * has_pol) / pol_denom
+    mg_rmse = jnp.sqrt(
+        jnp.sum(((margins - mg_t) ** 2) * present)
+        / jnp.maximum(jnp.sum(present), 1.0)
+    )
+    return total, (loss_pol, loss_win, mg_rmse, top1)
+
+
 def verify_rust_jax_parity() -> None:
-    print("Verifying exact Rust <-> JAX numerical parity & latency...", flush=True)
+    print("Verifying exact Rust <-> JAX numerical parity & gradients...", flush=True)
     params = init_triaxial_pv_net(jax.random.PRNGKey(42))
     print(f"TriAxialPolicyValueNet params: {count_params(params):,}")
     spec_json = export_triaxial_json(params)
     print(f"Exported JSON size: {len(spec_json) / 1024:.1f} KB")
 
-    # Collect 12 real 2p/3p/4p mid-round states via collect_imitation_data
+    # Verify lossless JAX <-> JSON round-trip
+    rt_params = import_triaxial_json(spec_json)
+    max_rt_err = max(
+        float(np.max(np.abs(np.asarray(a) - np.asarray(b))))
+        for a, b in zip(
+            jax.tree_util.tree_leaves(params),
+            jax.tree_util.tree_leaves(rt_params),
+        )
+    )
+    assert max_rt_err == 0.0, f"JSON round-trip drift: {max_rt_err}"
+
+    # Collect real 2p/3p/4p games and explicitly include full-factory, mid-round, and post-round states.
     agents = [BlauAgent(0)] * 4
-    ms = [agents[:2], agents[:3], agents[:4]]
-    _, raw_flat, _, _, _, _, _, _ = collect_imitation_data(ms)
-    x_raw = np.asarray(raw_flat, dtype=np.float32).reshape(-1, RAW_STATE_DIM)[:24]
+    ms = [agents[:2], agents[:3], agents[:4], agents[:2], agents[:3], agents[:4]]
+    batch = unpack_az_batch(collect_imitation_data(ms))
+    x_all = batch["x_raw"]
+    legal_sum = batch["legal"].sum(axis=-1)
+    n_all = batch["n"]
+
+    fac_start = 4 * RAW_PLAYER_DIM
+    fac_tiles = np.round(x_all[:, fac_start : fac_start + 45].sum(axis=-1) * 4.0)
+    center_tiles = np.round(x_all[:, fac_start + 45 : fac_start + 50].sum(axis=-1) * 10.0)
+    full_fac_mask = (legal_sum > 0.5) & (center_tiles == 0) & (fac_tiles == (2 * n_all + 1) * 4)
+    post_mask = legal_sum == 0.0
+    mid_mask = (legal_sum > 0.5) & (~full_fac_mask)
+
+    full_4p_idx = np.where(full_fac_mask & (n_all == 4))[0]
+    full_23_idx = np.where(full_fac_mask & (n_all < 4))[0]
+    mid_idx = np.where(mid_mask)[0]
+    post_idx = np.where(post_mask)[0]
+    assert len(full_4p_idx) >= 2, f"Expected 4p 9-factory states, got {len(full_4p_idx)}"
+    assert len(full_23_idx) >= 4, f"Expected 2p/3p full-factory states, got {len(full_23_idx)}"
+    assert len(mid_idx) >= 12, f"Expected mid-round states, got {len(mid_idx)}"
+    assert len(post_idx) >= 6, f"Expected post-round states, got {len(post_idx)}"
+    assert np.all(x_all[post_idx, fac_start : fac_start + 51] == 0.0)
+    assert np.all(x_all[post_idx, 58] == 1.0), "Post-round states must rotate to start player"
+
+    sel = np.concatenate(
+        [full_4p_idx[:6], full_23_idx[:6], mid_idx[:12], post_idx[:12]]
+    )
+    x_raw = x_all[sel]
 
     # JAX forward
     j_logits, j_margins, j_wlogits, _, _ = apply_triaxial_pv_net(
@@ -705,7 +797,6 @@ def verify_rust_jax_parity() -> None:
     r_margins = np.asarray(r_margins, dtype=np.float32).reshape(-1, 4)
 
     max_pol_err = float(np.max(np.abs(np.asarray(j_logits) - r_logits)))
-    # Compare active player slots only for margins & win_probs
     active_m = np.asarray(present) > 0.5
     max_wp_err = float(
         np.max(np.abs(np.asarray(j_wprobs)[active_m] - r_wprobs[active_m]))
@@ -714,7 +805,9 @@ def verify_rust_jax_parity() -> None:
         np.max(np.abs(np.asarray(j_margins)[active_m] - r_margins[active_m]))
     )
     print(
-        f"Max abs diff (Rust vs JAX) across {len(x_raw)} real 2p/3p/4p states:\n"
+        f"Max abs diff (Rust vs JAX) across {len(x_raw)} states "
+        f"({min(6, len(full_4p_idx))} full-4p, {min(6, len(full_23_idx))} full-2p/3p, "
+        f"{min(12, len(mid_idx))} mid-round, {min(12, len(post_idx))} post-round):\n"
         f"  policy_logits: {max_pol_err:.2e}\n"
         f"  win_probs:     {max_wp_err:.2e}\n"
         f"  margins:       {max_mg_err:.2e}"
@@ -722,7 +815,47 @@ def verify_rust_jax_parity() -> None:
     assert max_pol_err < 1e-4, f"Policy mismatch: {max_pol_err}"
     assert max_wp_err < 1e-4, f"Win prob mismatch: {max_wp_err}"
     assert max_mg_err < 1e-3, f"Margin mismatch: {max_mg_err}"
-    print("PARITY CHECK PASSED!", flush=True)
+
+    # Verify exact zero policy gradients on value-only (all post-round) batches!
+    val_only_idx = post_idx[:16]
+    (v_loss, v_mets), v_grads = jax.value_and_grad(compute_az_loss, has_aux=True)(
+        params,
+        jnp.asarray(batch["x_raw"][val_only_idx]),
+        jnp.asarray(batch["legal"][val_only_idx]),
+        jnp.asarray(batch["pi"][val_only_idx]),
+        jnp.asarray(batch["win"][val_only_idx]),
+        jnp.asarray(batch["margin"][val_only_idx]),
+        jnp.asarray(batch["rdelta"][val_only_idx]),
+        jnp.asarray(batch["bonus"][val_only_idx]),
+    )
+    assert np.isfinite(float(v_loss)), f"Non-finite value-only loss: {v_loss}"
+    assert float(v_mets[0]) == 0.0 and float(v_mets[3]) == 0.0
+    policy_only_keys = [
+        "pol_src_proj",
+        "pol_color_emb",
+        "pol_cnt_emb",
+        "pol_fit_proj",
+        "pol_cell_proj",
+        "pol_trash_proj",
+        "pol_row_bias",
+        "center_enc",
+    ]
+    for key in policy_only_keys:
+        for leaf in jax.tree_util.tree_leaves(v_grads[key]):
+            arr = np.asarray(leaf)
+            assert np.all(np.isfinite(arr)), f"Non-finite grad in {key}"
+            assert float(np.max(np.abs(arr))) == 0.0, (
+                f"Expected exact 0 policy grad in {key} on value-only batch, got {np.max(np.abs(arr))}"
+            )
+    for key in ("head_ln", "head1", "head2"):
+        g_norm = max(
+            float(np.max(np.abs(np.asarray(leaf))))
+            for leaf in jax.tree_util.tree_leaves(v_grads[key])
+        )
+        assert np.isfinite(g_norm) and g_norm > 0.0, (
+            f"Expected finite non-zero value grad in {key}, got {g_norm}"
+        )
+    print("PARITY + ZERO-POLICY-GRADIENT CHECKS PASSED!", flush=True)
 
     # Measure single-threaded latency of TriAxial eval and MCTS(32) / MCTS(64)
     t0 = time.perf_counter()
@@ -817,57 +950,9 @@ def make_trainer(
     opt_state = opt.init(params)
     ema_params = jax.tree_util.tree_map(lambda x: x.copy(), params)
 
-    def loss_fn(p, x_raw, legal, pi_t, win_t, mg_t, rd_t, bon_t):
-        logits, margins, win_logits, rd_p, bon_p = apply_triaxial_pv_net(p, x_raw)
-        present = x_raw[:, : 4 * RAW_PLAYER_DIM].reshape(-1, 4, RAW_PLAYER_DIM)[
-            :, :, 0
-        ]  # (B, 4)
-        n_active = jnp.maximum(jnp.sum(present, axis=-1), 1.0)
-
-        # 1. Policy cross-entropy over legal actions
-        masked_logits = jnp.where(legal > 0.5, logits, -1e9)
-        log_probs = jax.nn.log_softmax(masked_logits, axis=-1)
-        loss_pol = -jnp.mean(
-            jnp.sum(pi_t * jnp.where(legal > 0.5, log_probs, 0.0), axis=-1)
-        )
-
-        # 2. Multi-player winner distribution cross-entropy (active players)
-        masked_wl = jnp.where(present > 0.5, win_logits, -1e9)
-        log_wp = jax.nn.log_softmax(masked_wl, axis=-1)
-        loss_win = -jnp.mean(
-            jnp.sum(win_t * jnp.where(present > 0.5, log_wp, 0.0), axis=-1)
-        )
-
-        # 3. Multi-player margin Huber loss (scaled by /10 so balanced with CE losses)
-        mg_err = optax.huber_loss(margins, mg_t, delta=10.0) * present
-        loss_mg = jnp.mean(jnp.sum(mg_err, axis=-1) / n_active)
-
-        # 4. KataGo auxiliary heads (round delta + final bonuses)
-        rd_err = optax.huber_loss(rd_p, rd_t, delta=8.0) * present
-        loss_rd = jnp.mean(jnp.sum(rd_err, axis=-1) / n_active)
-        bon_err = optax.huber_loss(bon_p, bon_t, delta=8.0) * present
-        loss_bon = jnp.mean(jnp.sum(bon_err, axis=-1) / n_active)
-
-        total = (
-            loss_pol
-            + 1.5 * loss_win
-            + 0.15 * loss_mg
-            + 0.04 * loss_rd
-            + 0.04 * loss_bon
-        )
-        # Top-1 policy accuracy & margin RMSE for logging
-        pred_a = jnp.argmax(masked_logits, axis=-1)
-        targ_a = jnp.argmax(pi_t, axis=-1)
-        top1 = jnp.mean((pred_a == targ_a).astype(jnp.float32))
-        mg_rmse = jnp.sqrt(
-            jnp.sum(((margins - mg_t) ** 2) * present)
-            / jnp.maximum(jnp.sum(present), 1.0)
-        )
-        return total, (loss_pol, loss_win, mg_rmse, top1)
-
     @jax.jit
     def step(p, ema, st, x_raw, legal, pi_t, win_t, mg_t, rd_t, bon_t):
-        (loss, metrics), grads = jax.value_and_grad(loss_fn, has_aux=True)(
+        (loss, metrics), grads = jax.value_and_grad(compute_az_loss, has_aux=True)(
             p, x_raw, legal, pi_t, win_t, mg_t, rd_t, bon_t
         )
         updates, st = opt.update(grads, st, p)

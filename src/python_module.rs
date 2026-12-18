@@ -337,6 +337,48 @@ fn winner_shares(gs: &game_state::GameState) -> [f32; 4] {
     out
 }
 
+/// Backfills per-round score deltas (stripping end-of-game bonuses on the
+/// final round so they are not double-counted alongside the bonus head) and
+/// appends an empty-table post-round value sample when the game continues
+/// (matching the post-round leaves evaluated during MCTS).
+fn finalize_round_records(
+    gs: &game_state::GameState,
+    done: bool,
+    scores_before: &[i32],
+    records: &mut Vec<AzTurnRec>,
+    round_start: usize,
+) {
+    let n = gs.players.len();
+    let mut round_deltas = [0.0f32; 4];
+    for p in 0..n {
+        let end_bonus = if done {
+            all_bonuses(&gs.players[p].played_tiles)
+        } else {
+            0
+        };
+        round_deltas[p] =
+            (gs.players[p].score() - scores_before[p] - end_bonus) as f32;
+    }
+    for rec in &mut records[round_start..] {
+        for slot in 0..n {
+            let p = (rec.curr_player + slot) % n;
+            rec.rdelta_rot[slot] = round_deltas[p];
+        }
+    }
+    if !done {
+        let start = gs.start_player_idx();
+        records.push(AzTurnRec {
+            raw: extract_raw_state(gs, start),
+            legal: [0.0; ACTION_SPACE],
+            pi: [0.0; ACTION_SPACE],
+            curr_player: start,
+            rdelta_rot: [0.0; 4],
+            root_win_probs: None,
+            root_margins: None,
+        });
+    }
+}
+
 fn push_az_game_records(
     out: &mut AzChunk,
     gs: &game_state::GameState,
@@ -500,15 +542,13 @@ fn collect_imitation_data(
                                     }
                                 }
                                 let done = gs.finish_round()?;
-                                for rec in &mut records[round_start..] {
-                                    for slot in 0..n {
-                                        let p = (rec.curr_player + slot) % n;
-                                        rec.rdelta_rot[slot] = (gs.players[p]
-                                            .score()
-                                            - scores_before[p])
-                                            as f32;
-                                    }
-                                }
+                                finalize_round_records(
+                                    &gs,
+                                    done,
+                                    &scores_before,
+                                    &mut records,
+                                    round_start,
+                                );
                                 if done {
                                     break;
                                 }
@@ -630,15 +670,13 @@ fn play_alphazero_selfplay(
                                     }
                                 }
                                 let done = gs.finish_round()?;
-                                for rec in &mut records[round_start..] {
-                                    for slot in 0..n {
-                                        let p = (rec.curr_player + slot) % n;
-                                        rec.rdelta_rot[slot] = (gs.players[p]
-                                            .score()
-                                            - scores_before[p])
-                                            as f32;
-                                    }
-                                }
+                                finalize_round_records(
+                                    &gs,
+                                    done,
+                                    &scores_before,
+                                    &mut records,
+                                    round_start,
+                                );
                                 if done {
                                     break;
                                 }
@@ -675,4 +713,106 @@ fn blau(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(collect_imitation_data, m)?)?;
     m.add_function(wrap_pyfunction!(play_alphazero_selfplay, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::triaxial_net::RAW_PLAYER_DIM;
+    use crate::colors::Color;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    #[test]
+    fn finalize_round_records_strips_final_bonuses_and_records_post_round() {
+        let mut rng = ChaCha8Rng::seed_from_u64(77);
+        let mut gs = game_state::GameState::new(&["A", "B"], &mut rng).unwrap();
+        gs.start_round();
+
+        // Play out round 1 using valid moves (non-final round).
+        let scores_before: Vec<i32> =
+            gs.players.iter().map(|p| p.score()).collect();
+        let mut records = Vec::new();
+        loop {
+            let curr = gs.curr_player_idx;
+            let raw = extract_raw_state(&gs, curr);
+            let legal_acts = gs.canonical_legal_actions();
+            let mut legal = [0.0f32; ACTION_SPACE];
+            for &(aid, _) in &legal_acts {
+                legal[aid] = 1.0;
+            }
+            let (aid, mv) = legal_acts[0];
+            let mut pi = [0.0f32; ACTION_SPACE];
+            pi[aid] = 1.0;
+            records.push(AzTurnRec {
+                raw,
+                legal,
+                pi,
+                curr_player: curr,
+                rdelta_rot: [0.0; 4],
+                root_win_probs: None,
+                root_margins: None,
+            });
+            if gs.take_turn(&mv).unwrap() {
+                break;
+            }
+        }
+        let n_mid = records.len();
+        let done = gs.finish_round().unwrap();
+        assert!(!done);
+        finalize_round_records(&gs, done, &scores_before, &mut records, 0);
+
+        // Non-final round appends exactly one empty-table post-round record
+        // rotated to the next round's starting player.
+        assert_eq!(records.len(), n_mid + 1);
+        let post = records.last().unwrap();
+        assert_eq!(post.curr_player, gs.start_player_idx());
+        assert_eq!(
+            post.raw[58], 1.0,
+            "slot 0 must be next round's start player"
+        );
+        assert!(post.legal.iter().all(|&v| v == 0.0));
+        assert!(post.pi.iter().all(|&v| v == 0.0));
+        assert_eq!(post.rdelta_rot, [0.0; 4]);
+        let table_start = 4 * RAW_PLAYER_DIM;
+        assert!(
+            post.raw[table_start..table_start + 51]
+                .iter()
+                .all(|&v| v == 0.0),
+            "post-round state must have empty factories and center"
+        );
+
+        // Now test a final round where player 0 completes row 0:
+        // +5 tile points + +2 row bonus = +7 total score delta, so rdelta must be 5.0!
+        let mut gs_end =
+            game_state::GameState::new(&["A", "B"], &mut rng).unwrap();
+        gs_end.players[0].played_tiles[0] = [true, true, true, true, false];
+        gs_end.players[0].add_tiles(0, Color::Purple, 1).unwrap();
+        let scores_before_end: Vec<i32> =
+            gs_end.players.iter().map(|p| p.score()).collect();
+        let mut end_records = vec![AzTurnRec {
+            raw: extract_raw_state(&gs_end, 0),
+            legal: [1.0; ACTION_SPACE],
+            pi: [0.0; ACTION_SPACE],
+            curr_player: 0,
+            rdelta_rot: [0.0; 4],
+            root_win_probs: None,
+            root_margins: None,
+        }];
+        let done_end = gs_end.finish_round().unwrap();
+        assert!(done_end);
+        assert_eq!(gs_end.players[0].score(), 7);
+        assert_eq!(all_bonuses(&gs_end.players[0].played_tiles), 2);
+        finalize_round_records(
+            &gs_end,
+            done_end,
+            &scores_before_end,
+            &mut end_records,
+            0,
+        );
+        // No post-round record after terminal game end; final-round rdelta strips +2 row bonus.
+        assert_eq!(end_records.len(), 1);
+        assert_eq!(end_records[0].rdelta_rot[0], 5.0);
+        assert_eq!(end_records[0].rdelta_rot[1], 0.0);
+    }
 }
